@@ -90,6 +90,8 @@ all = [
 ]
 dev = [
   "build>=1.2",
+  "setuptools>=68.0",
+  "wheel>=0.43",
   "twine>=5.0",
 ]
 
