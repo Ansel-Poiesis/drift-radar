@@ -1,9 +1,9 @@
-"""Core Pydantic v2 data models for DriftRadar."""
+"""Core Pydantic v2 data models for DriftRadar v2.0."""
 
 from __future__ import annotations
 
 from enum import Enum
-from typing import Optional
+from typing import Any, Optional, Union
 
 from pydantic import BaseModel, Field
 
@@ -54,6 +54,31 @@ SEVERITY_RANK: dict[Severity, int] = {
     Severity.MEDIUM: 2,
     Severity.LOW: 1,
 }
+
+
+class ConditionPredicate(BaseModel):
+    """Structured applicability predicate scoping when a business invariant holds."""
+
+    var: str
+    op: str = "=="  # == | != | <= | < | >= | > | in | not_in
+    value: Union[str, float, int, bool, list[str]]
+
+    def display(self) -> str:
+        if isinstance(self.value, list):
+            joined = ",".join(str(v) for v in self.value)
+            return f"{self.var} {self.op} [{joined}]"
+        if isinstance(self.value, bool):
+            return f"{self.var}={str(self.value).lower()}"
+        if isinstance(self.value, float) and abs(self.value - round(self.value)) < 1e-9:
+            return f"{self.var}{self.op}{int(round(self.value))}"
+        return f"{self.var}{self.op}{self.value}"
+
+    def canonical_key(self) -> tuple[str, str, str]:
+        if isinstance(self.value, list):
+            val_repr = ",".join(sorted(str(v).lower() for v in self.value))
+        else:
+            val_repr = str(self.value).lower()
+        return (self.var.lower(), self.op, val_repr)
 
 
 class ArtifactSource(BaseModel):
@@ -111,12 +136,15 @@ class NormalizedQuantity(BaseModel):
                 "business_day": "工作日",
                 "cny": "元 (CNY)",
                 "percent": "%",
+                "count": "次",
             }
             unit_label = unit_map.get(self.canonical_unit, self.canonical_unit)
             if unit_label == "%":
                 val_str = f"{num_str}%"
-            else:
+            elif unit_label:
                 val_str = f"{num_str} {unit_label}"
+            else:
+                val_str = num_str
 
         tags: list[str] = []
         if self.basis == "tax_inclusive":
@@ -139,11 +167,21 @@ class AtomicInvariant(BaseModel):
     concept_key: str
     concept_label: str
     scope: str = "global"
+    conditions: list[ConditionPredicate] = Field(default_factory=list)
     quantity: NormalizedQuantity
     source: ArtifactSource
     confidence: float = Field(default=1.0, ge=0.0, le=1.0)
     extraction_method: str
     notes: Optional[str] = None
+
+    def condition_signature(self) -> tuple[tuple[str, str, str], ...]:
+        """Deterministic canonical signature of applicability conditions."""
+        return tuple(sorted(c.canonical_key() for c in self.conditions))
+
+    def condition_display(self) -> str:
+        if not self.conditions:
+            return ""
+        return " ∧ ".join(c.display() for c in self.conditions)
 
 
 class PatchSuggestion(BaseModel):
@@ -155,6 +193,9 @@ class PatchSuggestion(BaseModel):
     current_excerpt: str
     proposed_action: str
     suggested_value: str
+    replacement_line: Optional[str] = None
+    unified_diff: Optional[str] = None
+    auto_applicable: bool = False
 
 
 class ContradictionFinding(BaseModel):
@@ -173,7 +214,11 @@ class ContradictionFinding(BaseModel):
     canonical_reference: Optional[str] = None
     witness_value: Optional[float] = None
     witness_summary: Optional[str] = None
+    witness_context: dict[str, Any] = Field(default_factory=dict)
     interval_disjoint: bool = False
+    smt_verified: bool = False
+    solver_backend: str = "interval"
+    unified_diff: Optional[str] = None
     patch_suggestions: list[PatchSuggestion] = Field(default_factory=list)
 
 
@@ -192,8 +237,9 @@ class ScanReport(BaseModel):
 
     project_root: str
     generated_at: str
-    engine_version: str = "1.0.0"
+    engine_version: str = "2.0.0"
     artifacts: list[ArtifactSummary] = Field(default_factory=list)
     invariants: list[AtomicInvariant] = Field(default_factory=list)
     findings: list[ContradictionFinding] = Field(default_factory=list)
+    deadlocks: list[dict[str, Any]] = Field(default_factory=list)
     stats: dict[str, int] = Field(default_factory=dict)

@@ -482,4 +482,25 @@ def extract_quantity_from_clause(
             )
         return None
 
+    if dimension == "count":
+        m = re.search(
+            r"(\d+(?:,\d{3})*(?:\.\d+)?)\s*(次/分钟|次/秒|次|笔|条|个|位|字符|项|"
+            r"rpm|qps|requests?/min|requests?|attempts?|retries|chars?|characters?|items?|times?)",
+            cleaned_no_gloss,
+            re.IGNORECASE,
+        )
+        if not m:
+            return None
+        op_seg = _local_operator_segment(cleaned_no_gloss, m.start(), m.end())
+        op = normalize_operator(op_seg, default=default_operator)
+        val = float(m.group(1).replace(",", ""))
+        return NormalizedQuantity(
+            raw_value=m.group(0).strip(),
+            value=val,
+            canonical_unit="count",
+            dimension="count",
+            comparable_value=val,
+            operator=op,
+        )
+
     return None

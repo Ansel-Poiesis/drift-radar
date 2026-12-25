@@ -14,6 +14,7 @@ from rich.text import Text
 
 from drift_radar.interop import build_invariants_manifest
 from drift_radar.models import ConflictType, MediumType, ScanReport, Severity
+from drift_radar.patcher import build_combined_unified_diff
 
 SEVERITY_LABELS: dict[Severity, str] = {
     Severity.CRITICAL: "CRITICAL",
@@ -160,9 +161,10 @@ def render_html_report(report: ScanReport) -> str:
         witness_html = ""
         if f.witness_summary:
             w_cls = "witness-strip unsat" if f.interval_disjoint else "witness-strip"
+            w_tag = "Z3 SMT 反例见证" if f.smt_verified else "反例见证"
             witness_html = (
                 f'<div class="{w_cls}">'
-                f'<span class="witness-tag">反例见证</span>'
+                f'<span class="witness-tag">{w_tag}</span>'
                 f'<span>{esc(f.witness_summary)}</span>'
                 f"</div>"
             )
@@ -175,14 +177,18 @@ def render_html_report(report: ScanReport) -> str:
                   <div class="patch-meta">
                     <span class="mono">{esc(p.target_path)}:{p.line_start}</span>
                     <span class="patch-target">目标值 {esc(p.suggested_value)}</span>
+                    {'<span class="patch-auto">可自动应用</span>' if p.auto_applicable else ''}
                   </div>
                   <p class="patch-action">{esc(p.proposed_action)}</p>
+                  {f'<details class="diff-details"><summary>查看 Unified Diff 补丁</summary><pre class="diff-code"><code>{esc(p.unified_diff)}</code></pre></details>' if p.unified_diff else ''}
                 </div>
                 """
                 for p in f.patch_suggestions
             )
             patch_html = f'<div class="patch-box"><div class="section-label">对齐修改建议</div>{patch_items}</div>'
 
+        left_cond = f'<div class="cond-line mono">适用条件: {esc(f.left.condition_display())}</div>' if f.left.conditions else ""
+        right_cond = f'<div class="cond-line mono">适用条件: {esc(f.right.condition_display())}</div>' if f.right.conditions else ""
         left_notes = f'<div class="evidence-note">{esc(f.left.notes)}</div>' if f.left.notes else ""
         right_notes = f'<div class="evidence-note">{esc(f.right.notes)}</div>' if f.right.notes else ""
 
@@ -215,6 +221,7 @@ def render_html_report(report: ScanReport) -> str:
                     <span class="mono loc">{esc(f.left.source.location_label)}</span>
                   </div>
                   <div class="norm-value">{esc(f.left.quantity.display_compact())}</div>
+                  {left_cond}
                   <div class="symbol-line mono">{esc(f.left.source.symbol or '')}</div>
                   <pre class="excerpt"><code>{esc(f.left.source.excerpt)}</code></pre>
                   {left_notes}
@@ -226,6 +233,7 @@ def render_html_report(report: ScanReport) -> str:
                     <span class="mono loc">{esc(f.right.source.location_label)}</span>
                   </div>
                   <div class="norm-value">{esc(f.right.quantity.display_compact())}</div>
+                  {right_cond}
                   <div class="symbol-line mono">{esc(f.right.source.symbol or '')}</div>
                   <pre class="excerpt"><code>{esc(f.right.source.excerpt)}</code></pre>
                   {right_notes}
@@ -244,6 +252,15 @@ def render_html_report(report: ScanReport) -> str:
     )
 
     manifest_json = json.dumps(build_invariants_manifest(report), ensure_ascii=False).replace("</", "<\\/")
+    combined_diff_json = json.dumps(build_combined_unified_diff(report), ensure_ascii=False).replace("</", "<\\/")
+    deadlocks_html = ""
+    if report.deadlocks:
+        dl_items = "".join(f"<li>{esc(str(dl.get('summary', '')))}</li>" for dl in report.deadlocks)
+        deadlocks_html = (
+            f'<section class="deadlock-panel" aria-label="Z3 形式化逻辑死锁">'
+            f'<div class="section-label">Z3 SMT 形式化死锁告警 ({len(report.deadlocks)})</div>'
+            f'<ul class="deadlock-list">{dl_items}</ul></section>'
+        )
     stats = report.stats
     return f"""<!DOCTYPE html>
 <html lang="zh-CN">
@@ -651,6 +668,62 @@ def render_html_report(report: ScanReport) -> str:
       font-weight: 600;
       color: var(--accent);
     }}
+    .patch-auto {{
+      font-size: 12.5px;
+      font-weight: 600;
+      color: #166534;
+      background: #f0fdf4;
+      border: 1px solid #bbf7d0;
+      border-radius: 4px;
+      padding: 1px 6px;
+    }}
+    .cond-line {{
+      font-size: 13px;
+      color: var(--ink-secondary);
+      margin-bottom: 4px;
+    }}
+    .diff-details {{
+      margin-top: 6px;
+    }}
+    .diff-details summary {{
+      cursor: pointer;
+      font-size: 13.5px;
+      color: var(--accent);
+      font-weight: 500;
+      user-select: none;
+    }}
+    .diff-code {{
+      margin: 6px 0 0;
+      padding: 10px 12px;
+      background: #18181b;
+      color: #f4f4f5;
+      border-radius: 6px;
+      overflow-x: auto;
+      font-family: "Cascadia Code", "JetBrains Mono", Consolas, ui-monospace, monospace;
+      font-size: 13px;
+      line-height: 1.5;
+    }}
+    .deadlock-panel {{
+      background: var(--crit-bg);
+      border: 1px solid var(--crit-bd);
+      border-radius: 8px;
+      padding: 14px 18px;
+      margin-bottom: 20px;
+    }}
+    .deadlock-list {{
+      margin: 6px 0 0;
+      padding-left: 20px;
+      color: var(--crit-fg);
+      font-size: 14.5px;
+    }}
+    .export-btn.secondary {{
+      background: var(--surface);
+      color: var(--ink);
+      border: 1px solid var(--border-strong);
+    }}
+    .export-btn.secondary:hover {{
+      background: var(--surface-muted);
+    }}
     .patch-action {{
       margin: 0;
       color: var(--ink);
@@ -675,6 +748,7 @@ def render_html_report(report: ScanReport) -> str:
           <span class="mono">{esc(report.generated_at)}</span>
           <span class="mono">v{esc(report.engine_version)}</span>
         </div>
+        <button type="button" class="export-btn secondary" id="export-diff">导出 alignment.diff</button>
         <button type="button" class="export-btn" id="export-invariants">导出 invariants.v1.json</button>
       </div>
     </header>
@@ -697,10 +771,12 @@ def render_html_report(report: ScanReport) -> str:
         <div class="kpi-value critical">{stats.get('critical', 0)}</div>
       </div>
       <div class="kpi">
-        <div class="kpi-label">高危偏差 (High)</div>
-        <div class="kpi-value high">{stats.get('high', 0)}</div>
+        <div class="kpi-label">Z3 SMT 证实</div>
+        <div class="kpi-value">{stats.get('smt_verified', 0)}</div>
       </div>
     </section>
+
+    {deadlocks_html}
 
     <section class="matrix-strip" aria-label="冲突介质分布">
       <span class="matrix-label">冲突分布</span>
@@ -749,6 +825,7 @@ def render_html_report(report: ScanReport) -> str:
   </main>
 
   <script id="invariants-manifest" type="application/json">{manifest_json}</script>
+  <script id="combined-diff" type="application/json">{combined_diff_json}</script>
   <script>
     (function () {{
       let activeSev = 'all';
@@ -789,6 +866,21 @@ def render_html_report(report: ScanReport) -> str:
           const a = document.createElement('a');
           a.href = url;
           a.download = 'invariants.v1.json';
+          document.body.appendChild(a);
+          a.click();
+          a.remove();
+          URL.revokeObjectURL(url);
+        }});
+      }}
+      const exportDiffBtn = document.getElementById('export-diff');
+      if (exportDiffBtn) {{
+        exportDiffBtn.addEventListener('click', function () {{
+          const raw = JSON.parse(document.getElementById('combined-diff').textContent || '""');
+          const blob = new Blob([raw], {{ type: 'text/x-diff' }});
+          const url = URL.createObjectURL(blob);
+          const a = document.createElement('a');
+          a.href = url;
+          a.download = 'alignment.diff';
           document.body.appendChild(a);
           a.click();
           a.remove();

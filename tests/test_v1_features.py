@@ -235,6 +235,7 @@ class TestV1Features(unittest.TestCase):
                 "drift_list_invariants",
                 "drift_export_invariants",
                 "drift_check_clause",
+                "drift_generate_patch",
             ],
         )
 

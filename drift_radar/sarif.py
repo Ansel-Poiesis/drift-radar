@@ -106,6 +106,9 @@ def _finding_to_sarif_result(finding: ContradictionFinding) -> dict[str, Any]:
             "severity": finding.severity.value,
             "conflict_type": finding.conflict_type.value,
             "witness_value": finding.witness_value,
+            "witness_context": finding.witness_context,
+            "smt_verified": finding.smt_verified,
+            "solver_backend": finding.solver_backend,
             "disjoint": finding.interval_disjoint,
         },
     }

@@ -1,11 +1,11 @@
-"""Cross-medium invariant graph and contradiction compiler."""
+"""Cross-medium invariant graph and contradiction compiler (v2.0 with Z3 SMT & open discovery)."""
 
 from __future__ import annotations
 
 from collections import defaultdict
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
 
 from drift_radar.concepts import ConceptRegistry
 from drift_radar.extractors.base import ExtractorRegistry
@@ -23,7 +23,11 @@ from drift_radar.models import (
     SEVERITY_RANK,
 )
 from drift_radar.normalizer import compare_version_tuples, normalize_version
-from drift_radar.solver import solve_interval_conflict
+from drift_radar.smt_solver import (
+    check_conditions_overlap,
+    detect_concept_deadlocks,
+    solve_smt_conflict,
+)
 
 IGNORED_DIRS = {
     ".git",
@@ -55,13 +59,21 @@ MEDIUM_AUTHORITY: dict[MediumType, int] = {
 METHOD_PRIORITY: dict[str, int] = {
     "ast_constant": 1,
     "ts_constant": 1,
+    "go_constant": 1,
+    "java_constant": 1,
+    "env_config": 1,
     "sql_metadata": 1,
     "doc_metadata": 1,
     "yaml_scalar": 1,
     "json_scalar": 1,
     "csv_row": 1,
+    "xlsx_row": 1,
     "sql_check": 2,
+    "openapi_schema": 2,
+    "java_annotation": 2,
     "doc_clause_regex": 2,
+    "docx_clause": 2,
+    "pdf_clause": 2,
     "yaml_prompt_text": 2,
     "json_prompt_text": 2,
     "ast_pydantic_field": 3,
@@ -71,7 +83,10 @@ METHOD_PRIORITY: dict[str, int] = {
     "json_tool_schema": 3,
     "ast_compare": 4,
     "ts_compare": 4,
-    "llm_semantic_discovery": 5,
+    "go_compare": 4,
+    "java_compare": 4,
+    "open_discovery": 5,
+    "llm_semantic_discovery": 6,
 }
 
 
@@ -89,7 +104,6 @@ def _authority_sort_key(inv: AtomicInvariant) -> tuple[str, tuple[int, ...], int
     eff = inv.source.effective_date or ""
     ver = _parse_version_sort_key(inv.source.doc_version)
     med = MEDIUM_AUTHORITY.get(inv.source.medium, 0)
-    # Invert path lexicographically via negative isn't needed if stable tie-break is applied after
     return (eff, ver, med, "")
 
 
@@ -109,10 +123,14 @@ class DriftCompiler:
         extractor_registry: Optional[ExtractorRegistry] = None,
         concept_registry: Optional[ConceptRegistry] = None,
         discoverer: Optional[SemanticDiscoverer] = None,
+        open_discovery: bool = False,
+        attach_patches: bool = True,
     ) -> None:
         self.extractor_registry = extractor_registry or ExtractorRegistry.default()
         self.concept_registry = concept_registry
         self.discoverer = discoverer
+        self.open_discovery = open_discovery
+        self.attach_patches = attach_patches
 
     def discover_files(self, target_dir: Path) -> list[Path]:
         if target_dir.is_file():
@@ -139,12 +157,13 @@ class DriftCompiler:
         all_invariants: list[AtomicInvariant] = []
         artifacts: list[ArtifactSummary] = []
 
+        binary_exts = {".pdf", ".docx", ".xlsx", ".xlsm"}
         for file_path in files:
             extractor = self.extractor_registry.find_extractor(file_path)
             if extractor is None:
                 continue
             extracted = extractor.extract(file_path, root_dir, registry)
-            if self.discoverer is not None and file_path.suffix.lower() != ".pdf":
+            if self.discoverer is not None and file_path.suffix.lower() not in binary_exts:
                 raw_text = file_path.read_text(encoding="utf-8-sig", errors="replace")
                 rel_p = file_path.relative_to(root_dir).as_posix()
                 existing_keys = {inv.concept_key for inv in extracted}
@@ -181,6 +200,19 @@ class DriftCompiler:
                 )
             )
 
+        # Optional deterministic zero-config open-domain concept clustering across all files
+        if self.open_discovery:
+            from drift_radar.open_discovery import discover_open_domain_invariants
+
+            open_invs = discover_open_domain_invariants(files, root_dir, all_invariants)
+            if open_invs:
+                all_invariants.extend(open_invs)
+                counts_by_path: dict[str, int] = defaultdict(int)
+                for inv in open_invs:
+                    counts_by_path[inv.source.path] += 1
+                for art in artifacts:
+                    art.invariant_count += counts_by_path.get(art.path, 0)
+
         # Assign deterministic sequential IDs
         all_invariants.sort(
             key=lambda x: (x.source.path, x.source.line_start, x.concept_key, x.extraction_method)
@@ -188,12 +220,22 @@ class DriftCompiler:
         for idx, inv in enumerate(all_invariants, start=1):
             inv.id = f"INV-{idx:03d}"
 
-        findings = self._compile_contradictions(all_invariants, registry)
+        findings, deadlocks = self._compile_contradictions(all_invariants, registry)
+
+        if self.attach_patches and findings:
+            try:
+                from drift_radar.patcher import enrich_findings_with_patches
+
+                enrich_findings_with_patches(findings, root_dir, all_invariants)
+            except ImportError:
+                pass
 
         stats: dict[str, int] = {
             "artifacts_scanned": len(artifacts),
             "invariants_extracted": len(all_invariants),
             "findings_total": len(findings),
+            "deadlocks_total": len(deadlocks),
+            "smt_verified": sum(1 for f in findings if f.smt_verified),
             "critical": sum(1 for f in findings if f.severity == Severity.CRITICAL),
             "high": sum(1 for f in findings if f.severity == Severity.HIGH),
             "medium": sum(1 for f in findings if f.severity == Severity.MEDIUM),
@@ -207,9 +249,11 @@ class DriftCompiler:
         return ScanReport(
             project_root=root_dir.as_posix(),
             generated_at=datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            engine_version="2.0.0",
             artifacts=artifacts,
             invariants=all_invariants,
             findings=findings,
+            deadlocks=deadlocks,
             stats=stats,
         )
 
@@ -217,23 +261,25 @@ class DriftCompiler:
         self,
         invariants: list[AtomicInvariant],
         registry: ConceptRegistry,
-    ) -> list[ContradictionFinding]:
-        # Group by (concept_key, scope)
+    ) -> tuple[list[ContradictionFinding], list[dict[str, Any]]]:
         by_concept: dict[tuple[str, str], list[AtomicInvariant]] = defaultdict(list)
         for inv in invariants:
             by_concept[(inv.concept_key, inv.scope)].append(inv)
 
         raw_findings: list[ContradictionFinding] = []
+        deadlocks: list[dict[str, Any]] = []
         seen_pairs: set[tuple[str, str, str]] = set()
 
         for (concept_key, _scope), group in sorted(by_concept.items()):
-            # Step 1: Collapse intra-file assertions to primary representative & catch intra-file self-conflicts
-            by_file: dict[str, list[AtomicInvariant]] = defaultdict(list)
+            # Step 1: Collapse intra-file assertions per (file_path, condition_signature)
+            by_file_cond: dict[tuple[str, tuple[tuple[str, str, str], ...]], list[AtomicInvariant]] = defaultdict(list)
             for inv in group:
-                by_file[inv.source.path].append(inv)
+                by_file_cond[(inv.source.path, inv.condition_signature())].append(inv)
 
             representatives: list[AtomicInvariant] = []
-            for file_path, file_invs in sorted(by_file.items()):
+            by_file_reps: dict[str, list[AtomicInvariant]] = defaultdict(list)
+
+            for (file_path, _cond_sig), file_invs in sorted(by_file_cond.items()):
                 file_invs.sort(
                     key=lambda x: (METHOD_PRIORITY.get(x.extraction_method, 9), x.source.line_start)
                 )
@@ -258,41 +304,123 @@ class DriftCompiler:
                     note = f"同文件佐证: {', '.join(corroborating_lines)}"
                     primary.notes = f"{primary.notes}; {note}" if primary.notes else note
                 representatives.append(primary)
+                by_file_reps[file_path].append(primary)
+
+            # Also check intra-file overlapping condition branches (disjoint cohorts are skipped by Z3!)
+            for file_path, f_reps in sorted(by_file_reps.items()):
+                if len(f_reps) < 2:
+                    continue
+                for i in range(len(f_reps)):
+                    for j in range(i + 1, len(f_reps)):
+                        a, b = f_reps[i], f_reps[j]
+                        ov = check_conditions_overlap(a.conditions, b.conditions)
+                        if not ov.overlaps:
+                            continue
+                        intra = self._evaluate_pair(
+                            a, b, registry, canonical_hint=None, overlap_ctx=ov.witness_context
+                        )
+                        if intra is not None:
+                            pair_key = (
+                                f"{file_path}:{a.source.line_start}",
+                                f"{file_path}:{b.source.line_start}",
+                                concept_key,
+                            )
+                            if pair_key not in seen_pairs:
+                                seen_pairs.add(pair_key)
+                                raw_findings.append(intra)
 
             if len(representatives) < 2:
                 continue
 
-            # Step 2: Select canonical authority anchor
-            representatives.sort(key=lambda x: x.source.path)
+            # Detect multi-rule joint Z3 UNSAT deadlocks across distinct files
+            deadlocks.extend(detect_concept_deadlocks(concept_key, representatives[0].concept_label, representatives))
+
+            # Step 2: Rank representatives by authority
+            representatives.sort(key=lambda x: (x.source.path, x.source.line_start))
             representatives.sort(key=_authority_sort_key, reverse=True)
-            anchor = representatives[0]
-            canonical_ref = f"{anchor.source.location_label} ({anchor.quantity.display_compact()})"
 
-            # Compare every other artifact against the authoritative anchor
-            for other in representatives[1:]:
-                pair_key = tuple(sorted([anchor.source.path, other.source.path])) + (concept_key,)  # type: ignore[assignment]
-                if pair_key in seen_pairs:
-                    continue
-                finding = self._evaluate_pair(anchor, other, registry, canonical_hint=canonical_ref, anchor_inv=anchor)
-                if finding is not None:
-                    seen_pairs.add(pair_key)
-                    raw_findings.append(finding)
+            # Check whether this concept contains multi-cohort scoped rules
+            has_cohort_splits = any(bool(r.conditions) for r in representatives) and len(
+                {r.condition_signature() for r in representatives}
+            ) > 1
 
-            # Step 3: Always check direct CODE <-> PROMPT runtime alignment for executable business rules
-            if anchor.quantity.dimension != "version":
-                code_reps = [r for r in representatives if r.source.medium == MediumType.CODE]
-                prompt_reps = [r for r in representatives if r.source.medium == MediumType.PROMPT]
-                for c_rep in code_reps:
-                    for p_rep in prompt_reps:
-                        pair_key = tuple(sorted([c_rep.source.path, p_rep.source.path])) + (concept_key,)  # type: ignore[assignment]
+            def _rep_id(r: AtomicInvariant) -> str:
+                return f"{r.source.path}:{r.source.line_start}" if has_cohort_splits else r.source.path
+
+            if has_cohort_splits:
+                # For each cohort representative, compare against the highest-authority overlapping
+                # representative from every other file, skipping disjoint cohorts via Z3 SMT.
+                for idx_a, left in enumerate(representatives):
+                    for right in representatives[idx_a + 1 :]:
+                        if left.source.path == right.source.path:
+                            continue
+                        pair_key = tuple(sorted([_rep_id(left), _rep_id(right)])) + (concept_key,)  # type: ignore[assignment]
                         if pair_key in seen_pairs:
                             continue
-                        finding = self._evaluate_pair(c_rep, p_rep, registry, canonical_hint=canonical_ref, anchor_inv=anchor)
+                        ov = check_conditions_overlap(left.conditions, right.conditions)
+                        if not ov.overlaps:
+                            continue
+                        canonical_ref = f"{left.source.location_label} ({left.quantity.display_compact()})"
+                        finding = self._evaluate_pair(
+                            left,
+                            right,
+                            registry,
+                            canonical_hint=canonical_ref,
+                            anchor_inv=left,
+                            overlap_ctx=ov.witness_context,
+                        )
                         if finding is not None:
                             seen_pairs.add(pair_key)
                             raw_findings.append(finding)
+            else:
+                anchor = representatives[0]
+                canonical_ref = f"{anchor.source.location_label} ({anchor.quantity.display_compact()})"
 
-        # Sort findings by severity desc, conflict_type, concept_key, path
+                for other in representatives[1:]:
+                    if other.source.path == anchor.source.path:
+                        continue
+                    pair_key = tuple(sorted([anchor.source.path, other.source.path])) + (concept_key,)  # type: ignore[assignment]
+                    if pair_key in seen_pairs:
+                        continue
+                    ov = check_conditions_overlap(anchor.conditions, other.conditions)
+                    if not ov.overlaps:
+                        continue
+                    finding = self._evaluate_pair(
+                        anchor,
+                        other,
+                        registry,
+                        canonical_hint=canonical_ref,
+                        anchor_inv=anchor,
+                        overlap_ctx=ov.witness_context,
+                    )
+                    if finding is not None:
+                        seen_pairs.add(pair_key)
+                        raw_findings.append(finding)
+
+                # Step 3: Always check direct CODE <-> PROMPT runtime alignment
+                if anchor.quantity.dimension != "version":
+                    code_reps = [r for r in representatives if r.source.medium == MediumType.CODE]
+                    prompt_reps = [r for r in representatives if r.source.medium == MediumType.PROMPT]
+                    for c_rep in code_reps:
+                        for p_rep in prompt_reps:
+                            pair_key = tuple(sorted([c_rep.source.path, p_rep.source.path])) + (concept_key,)  # type: ignore[assignment]
+                            if pair_key in seen_pairs:
+                                continue
+                            ov = check_conditions_overlap(c_rep.conditions, p_rep.conditions)
+                            if not ov.overlaps:
+                                continue
+                            finding = self._evaluate_pair(
+                                c_rep,
+                                p_rep,
+                                registry,
+                                canonical_hint=canonical_ref,
+                                anchor_inv=anchor,
+                                overlap_ctx=ov.witness_context,
+                            )
+                            if finding is not None:
+                                seen_pairs.add(pair_key)
+                                raw_findings.append(finding)
+
         raw_findings.sort(
             key=lambda f: (
                 -SEVERITY_RANK[f.severity],
@@ -305,7 +433,7 @@ class DriftCompiler:
         for idx, f in enumerate(raw_findings, start=1):
             f.id = f"DRF-{idx:03d}"
 
-        return raw_findings
+        return raw_findings, deadlocks
 
     def _evaluate_pair(
         self,
@@ -314,6 +442,7 @@ class DriftCompiler:
         registry: ConceptRegistry,
         canonical_hint: Optional[str],
         anchor_inv: Optional[AtomicInvariant] = None,
+        overlap_ctx: Optional[dict[str, Any]] = None,
     ) -> Optional[ContradictionFinding]:
         qa = left.quantity
         qb = right.quantity
@@ -361,7 +490,7 @@ class DriftCompiler:
                 f"而 {right.source.path} 表述为「{qb.display_compact()}」，提前/延后时间极性完全相反。"
             )
 
-        # 3. Unit / tax-basis mismatch (even when raw numeric values look identical!)
+        # 3. Unit / tax-basis mismatch
         elif qa.basis and qb.basis and qa.basis != qb.basis:
             conflict_type = ConflictType.UNIT_BASIS_CONFLICT
             va = qa.comparable_value if qa.comparable_value is not None else qa.value
@@ -396,7 +525,6 @@ class DriftCompiler:
             va = qa.comparable_value if qa.comparable_value is not None else qa.value
             vb = qb.comparable_value if qb.comparable_value is not None else qb.value
 
-            # Opposite bound directions (e.g., <= vs >=)
             if (_is_upper_bound(qa.operator) and _is_lower_bound(qb.operator)) or (
                 _is_lower_bound(qa.operator) and _is_upper_bound(qb.operator)
             ):
@@ -414,10 +542,7 @@ class DriftCompiler:
                     MediumType.CODE,
                     MediumType.PROMPT,
                 }
-                if is_runtime_pair or ratio >= 2.0:
-                    severity = Severity.CRITICAL
-                else:
-                    severity = Severity.HIGH
+                severity = Severity.CRITICAL if (is_runtime_pair or ratio >= 2.0) else Severity.HIGH
 
                 title = f"{left.concept_label}数值阈值冲突（{qa.display_compact()} vs {qb.display_compact()}）"
                 if is_runtime_pair:
@@ -446,11 +571,9 @@ class DriftCompiler:
         if conflict_type is None:
             return None
 
-        interval_cmp = None
-        if qa.dimension not in {"boolean", "version"}:
-            interval_cmp = solve_interval_conflict(qa, qb)
-            if interval_cmp is not None and interval_cmp.disjoint and severity != Severity.CRITICAL:
-                severity = Severity.CRITICAL
+        smt_cmp = solve_smt_conflict(left, right, overlap_ctx=overlap_ctx)
+        if smt_cmp is not None and smt_cmp.disjoint and severity != Severity.CRITICAL:
+            severity = Severity.CRITICAL
 
         patches = self._build_patch_suggestions(left, right, conflict_type, canonical_hint, anchor_inv=anchor_inv)
         return ContradictionFinding(
@@ -465,9 +588,12 @@ class DriftCompiler:
             left=left,
             right=right,
             canonical_reference=canonical_hint,
-            witness_value=interval_cmp.witness_value if interval_cmp else None,
-            witness_summary=interval_cmp.witness_label if interval_cmp else None,
-            interval_disjoint=interval_cmp.disjoint if interval_cmp else False,
+            witness_value=smt_cmp.witness_value if smt_cmp else None,
+            witness_summary=smt_cmp.witness_label if smt_cmp else None,
+            witness_context=smt_cmp.witness_context if smt_cmp else {},
+            interval_disjoint=smt_cmp.disjoint if smt_cmp else False,
+            smt_verified=smt_cmp.smt_verified if smt_cmp else False,
+            solver_backend=smt_cmp.backend if smt_cmp else "interval",
             patch_suggestions=patches,
         )
 

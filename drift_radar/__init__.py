@@ -1,9 +1,11 @@
 """DriftRadar — Cross-medium enterprise business invariant & self-contradiction compiler."""
 
+from drift_radar.engine import DriftCompiler
 from drift_radar.models import (
     ArtifactSource,
     ArtifactSummary,
     AtomicInvariant,
+    ConditionPredicate,
     ConflictType,
     ContradictionFinding,
     MediumType,
@@ -14,13 +16,15 @@ from drift_radar.models import (
     Severity,
 )
 
-__version__ = "0.1.0"
+__version__ = "2.0.0"
 
 __all__ = [
     "__version__",
+    "DriftCompiler",
     "ArtifactSource",
     "ArtifactSummary",
     "AtomicInvariant",
+    "ConditionPredicate",
     "ConflictType",
     "ContradictionFinding",
     "MediumType",

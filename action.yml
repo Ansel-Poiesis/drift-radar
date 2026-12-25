@@ -1,0 +1,94 @@
+name: "DriftRadar Cross-Medium Invariant Check"
+description: "Compile business rules across Code, SQL, OpenAPI, Docs, Prompts, and Tables; detect contradictions with Z3 SMT witnesses, SARIF 2.1.0, and git-apply patches."
+author: "Ansel (Feng Mingchuan)"
+branding:
+  icon: "shield"
+  color: "red"
+
+inputs:
+  target:
+    description: "Directory or file to scan"
+    required: false
+    default: "."
+  fail-on:
+    description: "CI gate severity threshold (none | low | medium | high | critical)"
+    required: false
+    default: "high"
+  diff-range:
+    description: "Optional Git diff range (e.g. origin/main...HEAD) for incremental PR gating"
+    required: false
+    default: ""
+  open-discovery:
+    description: "Enable zero-config offline open-domain concept clustering ('true' or 'false')"
+    required: false
+    default: "false"
+  install-extras:
+    description: "Optional dependency extras to install (e.g. 'ast,smt,office' or 'all')"
+    required: false
+    default: "ast,smt,office"
+  sarif-out:
+    description: "Output path for OASIS SARIF 2.1.0 report"
+    required: false
+    default: "driftradar.sarif"
+  html-out:
+    description: "Output path for offline single-file HTML side-by-side report"
+    required: false
+    default: "driftradar-report.html"
+  patch-out:
+    description: "Output path for git-apply alignment patch"
+    required: false
+    default: "driftradar-alignment.diff"
+  pr-comment-out:
+    description: "Output path for GitHub PR Markdown comment"
+    required: false
+    default: "driftradar-pr-comment.md"
+
+outputs:
+  sarif-file:
+    description: "Generated SARIF 2.1.0 report path"
+    value: ${{ inputs.sarif-out }}
+  html-file:
+    description: "Generated offline HTML report path"
+    value: ${{ inputs.html-out }}
+  patch-file:
+    description: "Generated unified diff patch path"
+    value: ${{ inputs.patch-out }}
+  pr-comment-file:
+    description: "Generated PR Markdown comment path"
+    value: ${{ inputs.pr-comment-out }}
+
+runs:
+  using: "composite"
+  steps:
+    - name: Setup Python
+      uses: actions/setup-python@v5
+      with:
+        python-version: "3.11"
+
+    - name: Install DriftRadar
+      shell: bash
+      run: |
+        if [ -n "${{ inputs.install-extras }}" ]; then
+          python -m pip install --upgrade "${{ github.action_path }}[${{ inputs.install-extras }}]"
+        else
+          python -m pip install --upgrade "${{ github.action_path }}"
+        fi
+
+    - name: Run DriftRadar Scan
+      shell: bash
+      run: |
+        ARGS=(
+          scan "${{ inputs.target }}"
+          --sarif-out "${{ inputs.sarif-out }}"
+          --html-out "${{ inputs.html-out }}"
+          --patch-out "${{ inputs.patch-out }}"
+          --pr-comment-out "${{ inputs.pr-comment-out }}"
+          --fail-on "${{ inputs.fail-on }}"
+        )
+        if [ -n "${{ inputs.diff-range }}" ]; then
+          ARGS+=(--diff "${{ inputs.diff-range }}")
+        fi
+        if [ "${{ inputs.open-discovery }}" = "true" ]; then
+          ARGS+=(--open-discovery)
+        fi
+        python -B -X utf8 -m drift_radar "${ARGS[@]}"

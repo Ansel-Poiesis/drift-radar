@@ -47,19 +47,27 @@ class ExtractorRegistry:
     def default(cls) -> "ExtractorRegistry":
         from drift_radar.extractors.code_ast import CodeASTExtractor
         from drift_radar.extractors.doc_policy import DocPolicyExtractor
+        from drift_radar.extractors.openapi_env import EnvConfigExtractor, OpenAPIExtractor
+        from drift_radar.extractors.polyglot_ast import GoCodeExtractor, JavaCodeExtractor
         from drift_radar.extractors.prompt_rules import PromptRulesExtractor
         from drift_radar.extractors.sql_schema import SQLSchemaExtractor
         from drift_radar.extractors.table_csv import TableCSVExtractor
+        from drift_radar.extractors.table_excel import TableExcelExtractor
         from drift_radar.extractors.ts_js import TypeScriptCodeExtractor
 
         return cls(
             [
                 CodeASTExtractor(),
                 TypeScriptCodeExtractor(),
+                GoCodeExtractor(),
+                JavaCodeExtractor(),
                 SQLSchemaExtractor(),
+                EnvConfigExtractor(),
+                OpenAPIExtractor(),
                 DocPolicyExtractor(),
                 PromptRulesExtractor(),
                 TableCSVExtractor(),
+                TableExcelExtractor(),
             ]
         )
 

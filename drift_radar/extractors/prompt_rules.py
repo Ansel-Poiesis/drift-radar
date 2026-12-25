@@ -10,6 +10,7 @@ from typing import Any, Optional
 import yaml
 
 from drift_radar.concepts import ConceptRegistry, ConceptSpec
+from drift_radar.conditions import extract_text_conditions
 from drift_radar.extractors.base import BaseExtractor, rel_posix_path
 from drift_radar.models import ArtifactSource, AtomicInvariant, MediumType, NormalizedQuantity, Operator
 from drift_radar.normalizer import (
@@ -126,6 +127,15 @@ class PromptRulesExtractor(BaseExtractor):
                 return normalize_currency(num, unit, operator=op, context_text=context, raw_value=f"{raw_val} ({prop_name})")
             if spec.dimension == "rate":
                 return normalize_rate(num, "", operator=op, context_text=context, raw_value=str(raw_val))
+            if spec.dimension == "count":
+                return NormalizedQuantity(
+                    raw_value=f"{raw_val} ({prop_name})",
+                    value=num,
+                    canonical_unit="count",
+                    dimension="count",
+                    comparable_value=num,
+                    operator=op,
+                )
             return None
 
         def _extract_text_block(text: str, start_line: int, symbol_path: str) -> None:
@@ -136,6 +146,7 @@ class PromptRulesExtractor(BaseExtractor):
                 clauses = [c.strip() for c in re.split(r"[；;]", stripped) if c.strip()]
                 line_no = _find_clause_line(stripped, start_line)
                 for clause in clauses:
+                    clause_conds = extract_text_conditions(clause)
                     for spec in registry.rank_text_clauses(clause, exclude_version=True):
                         qty = extract_quantity_from_clause(clause, spec.dimension, spec.default_operator)
                         if qty is None:
@@ -144,6 +155,7 @@ class PromptRulesExtractor(BaseExtractor):
                             AtomicInvariant(
                                 concept_key=spec.key,
                                 concept_label=spec.label,
+                                conditions=list(clause_conds),
                                 quantity=qty,
                                 source=ArtifactSource(
                                     path=rel_path,
@@ -347,6 +359,7 @@ class PromptRulesExtractor(BaseExtractor):
                                     AtomicInvariant(
                                         concept_key=spec.key,
                                         concept_label=spec.label,
+                                        conditions=extract_text_conditions(clause),
                                         quantity=qty,
                                         source=ArtifactSource(
                                             path=rel_path,
@@ -414,4 +427,13 @@ def _normalize_json_scalar(
         return normalize_currency(val, "CNY", operator=op, context_text=context, raw_value=f"{val} ({key})")
     if spec.dimension == "rate":
         return normalize_rate(val, "", operator=op, context_text=context, raw_value=str(val))
+    if spec.dimension == "count":
+        return NormalizedQuantity(
+            raw_value=f"{val} ({key})",
+            value=float(val),
+            canonical_unit="count",
+            dimension="count",
+            comparable_value=float(val),
+            operator=op,
+        )
     return None

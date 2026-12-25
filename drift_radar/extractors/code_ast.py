@@ -1,4 +1,10 @@
-"""Python AST extractor for business constants, Pydantic Field bounds, and conditional thresholds."""
+"""Python AST extractor for business constants, Pydantic Field bounds, and conditional guards.
+
+v2.0 upgrades:
+  - Propagates enclosing `if` / `elif` / `else` branch predicates into `AtomicInvariant.conditions`
+    for multi-dimensional Z3 SMT solving.
+  - Resolves references to module-level scalar constants inside comparison guards.
+"""
 
 from __future__ import annotations
 
@@ -7,13 +13,20 @@ from pathlib import Path
 from typing import Any, Optional
 
 from drift_radar.concepts import ConceptRegistry, ConceptSpec
+from drift_radar.conditions import deduplicate_conditions, normalize_code_condition
 from drift_radar.extractors.base import BaseExtractor, rel_posix_path
-from drift_radar.models import ArtifactSource, AtomicInvariant, MediumType, NormalizedQuantity, Operator
+from drift_radar.models import (
+    ArtifactSource,
+    AtomicInvariant,
+    ConditionPredicate,
+    MediumType,
+    NormalizedQuantity,
+    Operator,
+)
 from drift_radar.normalizer import (
     normalize_boolean,
     normalize_currency,
     normalize_duration,
-    normalize_operator,
     normalize_rate,
     normalize_version,
 )
@@ -60,6 +73,77 @@ def _get_name(node: ast.AST) -> Optional[str]:
     if isinstance(node, ast.Attribute):
         return node.attr
     return None
+
+
+def _extract_conditions_from_test(test: ast.AST, *, negated: bool = False) -> list[ConditionPredicate]:
+    """Extract normalized cohort/scope predicates from a Python `if` test expression."""
+    preds: list[ConditionPredicate] = []
+
+    if isinstance(test, ast.UnaryOp) and isinstance(test.op, ast.Not):
+        return _extract_conditions_from_test(test.operand, negated=not negated)
+
+    if isinstance(test, ast.BoolOp) and isinstance(test.op, ast.And) and not negated:
+        for val in test.values:
+            preds.extend(_extract_conditions_from_test(val, negated=False))
+        return deduplicate_conditions(preds)
+
+    if isinstance(test, ast.Name) or isinstance(test, ast.Attribute):
+        name = _get_name(test)
+        if name:
+            p = normalize_code_condition(name, "==", True, negated=negated)
+            if p:
+                preds.append(p)
+        return preds
+
+    if isinstance(test, ast.Compare) and len(test.ops) == 1 and len(test.comparators) == 1:
+        op_node = test.ops[0]
+        left_name = _get_name(test.left)
+        comp = test.comparators[0]
+
+        if left_name and isinstance(op_node, (ast.In, ast.NotIn)):
+            if isinstance(comp, (ast.List, ast.Tuple, ast.Set)):
+                vals = [_extract_literal(el) for el in comp.elts]
+                vals = [v for v in vals if v is not None]
+                if vals:
+                    p = normalize_code_condition(
+                        left_name,
+                        "not_in" if isinstance(op_node, ast.NotIn) else "in",
+                        vals,
+                        negated=negated,
+                    )
+                    if p:
+                        preds.append(p)
+            return preds
+
+        cmp_op = AST_COMPARE_OP_MAP.get(type(op_node))
+        if cmp_op is None:
+            return preds
+        right_lit = _extract_literal(comp)
+        if left_name and right_lit is not None:
+            p = normalize_code_condition(left_name, cmp_op.value, right_lit, negated=negated)
+            if p:
+                preds.append(p)
+            return preds
+        right_name = _get_name(comp)
+        left_lit = _extract_literal(test.left)
+        if right_name and left_lit is not None:
+            flipped = FLIPPED_OP_MAP.get(cmp_op, cmp_op)
+            p = normalize_code_condition(right_name, flipped.value, left_lit, negated=negated)
+            if p:
+                preds.append(p)
+
+    return preds
+
+
+def _stmt_is_rejection(stmts: list[ast.stmt]) -> bool:
+    if len(stmts) != 1:
+        return False
+    stmt = stmts[0]
+    if isinstance(stmt, ast.Raise):
+        return True
+    if isinstance(stmt, ast.Return) and stmt.value is not None:
+        return _extract_literal(stmt.value) is False
+    return False
 
 
 class CodeASTExtractor(BaseExtractor):
@@ -168,7 +252,6 @@ class CodeASTExtractor(BaseExtractor):
 
             if spec.dimension == "duration":
                 unit = "business_day" if "business" in lowered_name or "working" in lowered_name else "days"
-                # Default renewal_notice in code constants is advance-notice ('before') unless tagged otherwise
                 if not basis and spec.key == "subscription.renewal_notice_days":
                     if "after" in lowered_name or "延后" in context_line:
                         basis = "after"
@@ -204,7 +287,180 @@ class CodeASTExtractor(BaseExtractor):
                     raw_value=str(raw_val),
                 )
 
+            if spec.dimension == "count":
+                return NormalizedQuantity(
+                    raw_value=f"{raw_val} ({var_name})",
+                    value=float(raw_val),
+                    canonical_unit="count",
+                    dimension="count",
+                    comparable_value=float(raw_val),
+                    operator=op,
+                )
+
             return None
+
+        def _resolve_scalar(node: ast.AST) -> Any:
+            lit = _extract_literal(node)
+            if lit is not None:
+                return lit
+            if isinstance(node, ast.Name) and node.id in module_constants:
+                return module_constants[node.id]
+            return None
+
+        def _extract_compares_in_expr(
+            expr: ast.AST,
+            *,
+            func_symbol: str,
+            active_conditions: list[ConditionPredicate],
+            is_rejection: bool = False,
+        ) -> None:
+            # Handle compound `if tier == 'vip' and days <= 30:` by collecting sibling conditions
+            extra_conds = _extract_conditions_from_test(expr, negated=False)
+            combined_conds = deduplicate_conditions(list(active_conditions) + extra_conds)
+
+            for sub in ast.walk(expr):
+                if not isinstance(sub, ast.Compare) or len(sub.ops) != 1 or len(sub.comparators) != 1:
+                    continue
+                cmp_op = AST_COMPARE_OP_MAP.get(type(sub.ops[0]))
+                if cmp_op is None:
+                    continue
+
+                left_name = _get_name(sub.left)
+                right_name = _get_name(sub.comparators[0])
+                left_val = _resolve_scalar(sub.left)
+                right_val = _resolve_scalar(sub.comparators[0])
+
+                var_name: Optional[str] = None
+                const_val: Any = None
+                effective_op = cmp_op
+
+                if left_name and right_val is not None:
+                    var_name = left_name
+                    const_val = right_val
+                elif right_name and left_val is not None:
+                    var_name = right_name
+                    const_val = left_val
+                    effective_op = FLIPPED_OP_MAP.get(cmp_op, cmp_op)
+
+                if not var_name or const_val is None:
+                    continue
+
+                spec = registry.match_code_identifier(var_name)
+                if spec is None:
+                    continue
+
+                lineno = getattr(sub, "lineno", 1)
+                end_lineno = getattr(sub, "end_lineno", lineno)
+                excerpt = _line_excerpt(lineno, end_lineno)
+
+                if is_rejection and expr is sub:
+                    inverse_map = {
+                        Operator.GT: Operator.LTE,
+                        Operator.GTE: Operator.LT,
+                        Operator.LT: Operator.GTE,
+                        Operator.LTE: Operator.GT,
+                    }
+                    effective_op = inverse_map.get(effective_op, effective_op)
+
+                qty = _build_quantity(spec, var_name, const_val, effective_op, excerpt)
+                if qty:
+                    invariants.append(
+                        AtomicInvariant(
+                            concept_key=spec.key,
+                            concept_label=spec.label,
+                            conditions=combined_conds,
+                            quantity=qty,
+                            source=ArtifactSource(
+                                path=rel_path,
+                                medium=MediumType.CODE,
+                                line_start=lineno,
+                                line_end=end_lineno,
+                                symbol=f"{func_symbol}::{var_name}",
+                                excerpt=excerpt,
+                                doc_version=doc_version,
+                                effective_date=effective_date,
+                            ),
+                            extraction_method="ast_compare",
+                            confidence=0.92,
+                        )
+                    )
+
+        def _visit_block(
+            stmts: list[ast.stmt],
+            *,
+            func_symbol: str,
+            active_conditions: list[ConditionPredicate],
+        ) -> None:
+            for stmt in stmts:
+                if isinstance(stmt, ast.If):
+                    is_rej = _stmt_is_rejection(stmt.body)
+                    _extract_compares_in_expr(
+                        stmt.test,
+                        func_symbol=func_symbol,
+                        active_conditions=active_conditions,
+                        is_rejection=is_rej,
+                    )
+                    pos_conds = _extract_conditions_from_test(stmt.test, negated=False)
+                    branch_conds = deduplicate_conditions(list(active_conditions) + pos_conds)
+                    _visit_block(stmt.body, func_symbol=func_symbol, active_conditions=branch_conds)
+                    if stmt.orelse:
+                        neg_conds = _extract_conditions_from_test(stmt.test, negated=True)
+                        else_conds = deduplicate_conditions(list(active_conditions) + neg_conds)
+                        _visit_block(stmt.orelse, func_symbol=func_symbol, active_conditions=else_conds)
+                elif isinstance(stmt, ast.Return) and stmt.value is not None:
+                    _extract_compares_in_expr(
+                        stmt.value,
+                        func_symbol=func_symbol,
+                        active_conditions=active_conditions,
+                        is_rejection=False,
+                    )
+                elif isinstance(stmt, (ast.Assign, ast.AnnAssign)):
+                    target_name = None
+                    val_node = stmt.value
+                    if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1 and isinstance(stmt.targets[0], ast.Name):
+                        target_name = stmt.targets[0].id
+                    elif isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name):
+                        target_name = stmt.target.id
+                    if target_name and val_node is not None:
+                        spec = registry.match_code_identifier(target_name)
+                        lit = _extract_literal(val_node)
+                        if spec is not None and lit is not None and active_conditions:
+                            lineno = getattr(stmt, "lineno", 1)
+                            end_lineno = getattr(stmt, "end_lineno", lineno)
+                            excerpt = _line_excerpt(lineno, end_lineno)
+                            qty = _build_quantity(spec, target_name, lit, spec.default_operator, excerpt)
+                            if qty:
+                                invariants.append(
+                                    AtomicInvariant(
+                                        concept_key=spec.key,
+                                        concept_label=spec.label,
+                                        conditions=list(active_conditions),
+                                        quantity=qty,
+                                        source=ArtifactSource(
+                                            path=rel_path,
+                                            medium=MediumType.CODE,
+                                            line_start=lineno,
+                                            line_end=end_lineno,
+                                            symbol=f"{func_symbol}::{target_name}",
+                                            excerpt=excerpt,
+                                            doc_version=doc_version,
+                                            effective_date=effective_date,
+                                        ),
+                                        extraction_method="ast_compare",
+                                        confidence=0.92,
+                                    )
+                                )
+                        elif val_node is not None:
+                            _extract_compares_in_expr(
+                                val_node,
+                                func_symbol=func_symbol,
+                                active_conditions=active_conditions,
+                                is_rejection=False,
+                            )
+                elif isinstance(stmt, (ast.For, ast.While, ast.With, ast.Try)):
+                    for sub_body in (getattr(stmt, "body", []), getattr(stmt, "orelse", [])):
+                        if sub_body:
+                            _visit_block(sub_body, func_symbol=func_symbol, active_conditions=active_conditions)
 
         # Second pass: module assignments, class Pydantic Field constraints, function conditions
         def _visit_assignments(stmts: list[ast.stmt], scope_prefix: str = "") -> None:
@@ -214,7 +470,7 @@ class CodeASTExtractor(BaseExtractor):
                     continue
 
                 if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                    _visit_function(node, f"{scope_prefix}{node.name}")
+                    _visit_block(node.body, func_symbol=f"{scope_prefix}{node.name}", active_conditions=[])
                     continue
 
                 target_name: Optional[str] = None
@@ -250,7 +506,6 @@ class CodeASTExtractor(BaseExtractor):
                             bound_val = _extract_literal(kw.value)
                             if bound_val is None:
                                 continue
-                            # Skip trivial non-negativity validation guards (e.g. ge=0, gt=0)
                             if kw.arg in {"ge", "gt"} and isinstance(bound_val, (int, float)) and bound_val <= 0:
                                 continue
                             qty = _build_quantity(
@@ -314,89 +569,5 @@ class CodeASTExtractor(BaseExtractor):
                         )
                     )
 
-        def _visit_function(func: ast.FunctionDef | ast.AsyncFunctionDef, func_symbol: str) -> None:
-            for sub in ast.walk(func):
-                if not isinstance(sub, ast.Compare) or len(sub.ops) != 1 or len(sub.comparators) != 1:
-                    continue
-                cmp_op = AST_COMPARE_OP_MAP.get(type(sub.ops[0]))
-                if cmp_op is None:
-                    continue
-
-                left_name = _get_name(sub.left)
-                right_name = _get_name(sub.comparators[0])
-                left_lit = _extract_literal(sub.left)
-                right_lit = _extract_literal(sub.comparators[0])
-
-                var_name: Optional[str] = None
-                const_val: Any = None
-                effective_op = cmp_op
-
-                if left_name and right_lit is not None:
-                    var_name = left_name
-                    const_val = right_lit
-                elif right_name and left_lit is not None:
-                    var_name = right_name
-                    const_val = left_lit
-                    effective_op = FLIPPED_OP_MAP.get(cmp_op, cmp_op)
-
-                if not var_name or const_val is None:
-                    continue
-
-                spec = registry.match_code_identifier(var_name)
-                if spec is None:
-                    continue
-
-                lineno = getattr(sub, "lineno", 1)
-                end_lineno = getattr(sub, "end_lineno", lineno)
-                excerpt = _line_excerpt(lineno, end_lineno)
-
-                # If this branch is an early-rejection guard (e.g. `if notice_days < 3: return False`),
-                # invert strict rejection inequality to the acceptance invariant (`>= 3`).
-                if _is_rejection_guard(func, sub):
-                    inverse_map = {
-                        Operator.GT: Operator.LTE,
-                        Operator.GTE: Operator.LT,
-                        Operator.LT: Operator.GTE,
-                        Operator.LTE: Operator.GT,
-                    }
-                    effective_op = inverse_map.get(effective_op, effective_op)
-
-                qty = _build_quantity(spec, var_name, const_val, effective_op, excerpt)
-                if qty:
-                    invariants.append(
-                        AtomicInvariant(
-                            concept_key=spec.key,
-                            concept_label=spec.label,
-                            quantity=qty,
-                            source=ArtifactSource(
-                                path=rel_path,
-                                medium=MediumType.CODE,
-                                line_start=lineno,
-                                line_end=end_lineno,
-                                symbol=f"{func_symbol}::{var_name}",
-                                excerpt=excerpt,
-                                doc_version=doc_version,
-                                effective_date=effective_date,
-                            ),
-                            extraction_method="ast_compare",
-                            confidence=0.92,
-                        )
-                    )
-
         _visit_assignments(tree.body)
         return invariants
-
-
-def _is_rejection_guard(func: ast.AST, compare_node: ast.Compare) -> bool:
-    """Detect guard clauses like `if x > 14: raise ValueError(...)` or `return False`."""
-    for node in ast.walk(func):
-        if isinstance(node, ast.If) and node.test is compare_node:
-            if len(node.body) == 1:
-                stmt = node.body[0]
-                if isinstance(stmt, ast.Raise):
-                    return True
-                if isinstance(stmt, ast.Return):
-                    val = _extract_literal(stmt.value) if stmt.value is not None else None
-                    if val is False:
-                        return True
-    return False

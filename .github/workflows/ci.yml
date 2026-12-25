@@ -1,0 +1,45 @@
+name: DriftRadar CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  test-and-benchmark:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python-version: ["3.11", "3.12"]
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Install package with full AST/SMT/Office stack
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e ".[ast,smt,office,pdf,dev]"
+
+      - name: Run full unit test suite
+        run: python -B -X utf8 -m unittest discover -s tests -v
+
+      - name: Run enterprise benchmark regression
+        run: |
+          python -B -X utf8 -m drift_radar benchmark \
+            --json-out .runtime/benchmark.json \
+            --md-out .runtime/benchmark.md
+
+      - name: Build sdist and wheel
+        run: python -B -X utf8 -m build --no-isolation
+
+      - name: Verify demo & SARIF generation
+        run: |
+          python -B -X utf8 -m drift_radar demo
+          test -f .runtime/demo_report.sarif
+          test -f .runtime/demo_alignment.diff

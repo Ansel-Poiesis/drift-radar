@@ -1,4 +1,4 @@
-"""Policy document extractor for Markdown, plain text, and optional PDF files."""
+"""Policy document extractor for Markdown, plain text, PDF, and Word (`.docx`) documents."""
 
 from __future__ import annotations
 
@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Optional
 
 from drift_radar.concepts import ConceptRegistry
+from drift_radar.conditions import extract_text_conditions
 from drift_radar.extractors.base import BaseExtractor, rel_posix_path
 from drift_radar.models import ArtifactSource, AtomicInvariant, MediumType
 from drift_radar.normalizer import extract_quantity_from_clause, normalize_version
@@ -22,15 +23,16 @@ EFFECTIVE_DATE_RE = re.compile(
 HEADING_RE = re.compile(r"^\s*(#{1,6})\s+(.+?)\s*$")
 
 
-def _read_document_lines(path: Path) -> list[str]:
-    if path.suffix.lower() == ".pdf":
+def _read_document_lines(path: Path) -> tuple[list[str], str]:
+    suffix = path.suffix.lower()
+    if suffix == ".pdf":
         try:
             import pymupdf as fitz  # type: ignore[import-not-found]
         except ImportError:
             try:
                 import fitz  # type: ignore[import-not-found]
             except ImportError:
-                return []
+                return [], "doc_clause_regex"
         doc = fitz.open(str(path))
         lines: list[str] = []
         try:
@@ -38,15 +40,40 @@ def _read_document_lines(path: Path) -> list[str]:
                 lines.extend(page.get_text("text").splitlines())
         finally:
             doc.close()
-        return lines
-    return path.read_text(encoding="utf-8-sig").splitlines()
+        return lines, "pdf_clause"
+
+    if suffix == ".docx":
+        try:
+            import docx  # type: ignore[import-not-found]
+        except ImportError:
+            return [], "docx_clause"
+        doc = docx.Document(str(path))
+        lines = []
+        for para in doc.paragraphs:
+            txt = para.text.strip()
+            if not txt:
+                continue
+            style_name = (para.style.name if para.style else "").lower()
+            if style_name.startswith("heading"):
+                lines.append(f"## {txt}")
+            else:
+                lines.append(txt)
+        for table in doc.tables:
+            for row in table.rows:
+                cells = [c.text.strip().replace("\n", " ") for c in row.cells]
+                row_txt = " | ".join(c for c in cells if c)
+                if row_txt:
+                    lines.append(row_txt)
+        return lines, "docx_clause"
+
+    return path.read_text(encoding="utf-8-sig").splitlines(), "doc_clause_regex"
 
 
 class DocPolicyExtractor(BaseExtractor):
-    """Extract business policy invariants from Markdown/Text/PDF documents with exact line numbers."""
+    """Extract business policy invariants from Markdown/Text/PDF/Word documents with exact provenance."""
 
     medium = MediumType.DOC
-    supported_extensions = (".md", ".markdown", ".txt", ".pdf")
+    supported_extensions = (".md", ".markdown", ".txt", ".pdf", ".docx")
 
     def extract(
         self,
@@ -54,7 +81,7 @@ class DocPolicyExtractor(BaseExtractor):
         root_dir: Path,
         registry: ConceptRegistry,
     ) -> list[AtomicInvariant]:
-        lines = _read_document_lines(path)
+        lines, method_name = _read_document_lines(path)
         if not lines:
             return []
 
@@ -105,6 +132,7 @@ class DocPolicyExtractor(BaseExtractor):
         # Second pass: scan clauses outside fenced code blocks
         in_code_fence = False
         current_heading = "document"
+        heading_conditions = []
 
         for idx, raw_line in enumerate(lines, start=1):
             stripped = raw_line.strip()
@@ -117,29 +145,38 @@ class DocPolicyExtractor(BaseExtractor):
             hm = HEADING_RE.match(stripped)
             if hm:
                 current_heading = hm.group(2).strip()
+                heading_conditions = extract_text_conditions(current_heading)
                 continue
 
-            # Skip pure Markdown table separator lines or frontmatter delimiters
             if stripped in {"---", "..."} or re.fullmatch(r"[\|\-\s:]+", stripped):
                 continue
 
-            # Split multi-clause lines on Chinese/English semicolons while keeping original line ref
             sub_clauses = [c.strip() for c in re.split(r"[；;]", stripped) if c.strip()]
-            seen_keys_on_line: set[str] = set()
+            seen_keys_on_line: set[tuple[str, str]] = set()
 
             for clause in sub_clauses:
                 candidates = registry.rank_text_clauses(clause, exclude_version=True)
+                clause_conds = extract_text_conditions(clause)
+                # Inherit heading cohort only if clause does not specify its own cohort on the same var
+                merged_conds = list(clause_conds)
+                clause_vars = {c.var for c in clause_conds}
+                for hc in heading_conditions:
+                    if hc.var not in clause_vars:
+                        merged_conds.append(hc)
+
+                cond_sig = "|".join(c.display() for c in merged_conds)
                 for spec in candidates:
-                    if spec.key in seen_keys_on_line:
+                    if (spec.key, cond_sig) in seen_keys_on_line:
                         continue
                     qty = extract_quantity_from_clause(clause, spec.dimension, spec.default_operator)
                     if qty is None:
                         continue
-                    seen_keys_on_line.add(spec.key)
+                    seen_keys_on_line.add((spec.key, cond_sig))
                     invariants.append(
                         AtomicInvariant(
                             concept_key=spec.key,
                             concept_label=spec.label,
+                            conditions=merged_conds,
                             quantity=qty,
                             source=ArtifactSource(
                                 path=rel_path,
@@ -151,7 +188,7 @@ class DocPolicyExtractor(BaseExtractor):
                                 doc_version=doc_version,
                                 effective_date=effective_date,
                             ),
-                            extraction_method="doc_clause_regex",
+                            extraction_method=method_name,
                             confidence=0.95,
                         )
                     )

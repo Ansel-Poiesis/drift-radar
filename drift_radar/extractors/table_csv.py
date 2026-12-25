@@ -1,4 +1,4 @@
-"""CSV/TSV pricing and business-parameter table extractor."""
+"""CSV/TSV pricing and business-parameter table extractor (with structured condition support)."""
 
 from __future__ import annotations
 
@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Optional
 
 from drift_radar.concepts import ConceptRegistry
+from drift_radar.conditions import deduplicate_conditions, parse_scope_conditions
 from drift_radar.extractors.base import BaseExtractor, rel_posix_path
 from drift_radar.models import ArtifactSource, AtomicInvariant, MediumType, NormalizedQuantity
 from drift_radar.normalizer import (
@@ -26,6 +27,62 @@ def _pick_col(row: dict[str, str], candidates: tuple[str, ...]) -> str:
         if cand in lowered_map and lowered_map[cand] != "":
             return lowered_map[cand]
     return ""
+
+
+def build_table_quantity(
+    dimension: str,
+    val_raw: str,
+    unit_raw: str,
+    basis_raw: str,
+    op,
+    context: str,
+) -> Optional[NormalizedQuantity]:
+    """Shared deterministic quantity normalizer for CSV and Excel table rows."""
+    if dimension == "version":
+        return normalize_version(val_raw)
+    if dimension == "boolean":
+        return normalize_boolean(val_raw, context_text=context)
+    if dimension == "duration":
+        return normalize_duration(
+            val_raw,
+            unit_raw or "天",
+            operator=op,
+            context_text=context,
+            explicit_basis=basis_raw or None,
+            raw_value=f"{val_raw} {unit_raw}".strip(),
+        )
+    if dimension == "currency":
+        return normalize_currency(
+            val_raw,
+            unit_raw or "元",
+            operator=op,
+            context_text=context,
+            explicit_basis=basis_raw or None,
+            raw_value=f"{val_raw} {unit_raw}".strip(),
+        )
+    if dimension == "rate":
+        return normalize_rate(
+            val_raw,
+            unit_raw,
+            operator=op,
+            context_text=context,
+            explicit_basis=basis_raw or None,
+            raw_value=f"{val_raw}{unit_raw if unit_raw == '%' else ''}".strip(),
+        )
+    if dimension == "count":
+        try:
+            num = float(str(val_raw).replace(",", "").strip())
+        except ValueError:
+            return None
+        return NormalizedQuantity(
+            raw_value=f"{val_raw} {unit_raw}".strip(),
+            value=num,
+            canonical_unit="count",
+            dimension="count",
+            comparable_value=num,
+            operator=op,
+        )
+    return None
 
 
 class TableCSVExtractor(BaseExtractor):
@@ -53,7 +110,6 @@ class TableCSVExtractor(BaseExtractor):
         if not rows:
             return []
 
-        # Pre-scan table-level version and latest effective date
         table_version: Optional[str] = None
         table_effective_date: Optional[str] = None
         for row in rows:
@@ -75,6 +131,7 @@ class TableCSVExtractor(BaseExtractor):
             unit_raw = _pick_col(row, ("unit", "单位"))
             basis_raw = _pick_col(row, ("basis", "tax_basis", "direction", "口径"))
             scope_raw = _pick_col(row, ("scope", "plan", "适用范围")) or "global"
+            cond_raw = _pick_col(row, ("condition", "conditions", "前提条件", "条件"))
             eff_raw = _pick_col(row, ("effective_date", "updated_at", "生效日期")) or table_effective_date
             notes_raw = _pick_col(row, ("notes", "description", "说明", "备注"))
 
@@ -87,49 +144,21 @@ class TableCSVExtractor(BaseExtractor):
 
             op = normalize_operator(op_raw, default=spec.default_operator) if op_raw else spec.default_operator
             context = f"{metric} {val_raw} {unit_raw} {basis_raw} {notes_raw}".strip()
-            qty: Optional[NormalizedQuantity] = None
-
-            if spec.dimension == "version":
-                qty = normalize_version(val_raw)
-            elif spec.dimension == "boolean":
-                qty = normalize_boolean(val_raw, context_text=context)
-            elif spec.dimension == "duration":
-                qty = normalize_duration(
-                    val_raw,
-                    unit_raw or "天",
-                    operator=op,
-                    context_text=context,
-                    explicit_basis=basis_raw or None,
-                    raw_value=f"{val_raw} {unit_raw}".strip(),
-                )
-            elif spec.dimension == "currency":
-                qty = normalize_currency(
-                    val_raw,
-                    unit_raw or "元",
-                    operator=op,
-                    context_text=context,
-                    explicit_basis=basis_raw or None,
-                    raw_value=f"{val_raw} {unit_raw}".strip(),
-                )
-            elif spec.dimension == "rate":
-                qty = normalize_rate(
-                    val_raw,
-                    unit_raw,
-                    operator=op,
-                    context_text=context,
-                    explicit_basis=basis_raw or None,
-                    raw_value=f"{val_raw}{unit_raw if unit_raw == '%' else ''}".strip(),
-                )
-
+            qty = build_table_quantity(spec.dimension, val_raw, unit_raw, basis_raw, op, context)
             if qty is None:
                 continue
+
+            norm_scope, scope_preds = parse_scope_conditions(scope_raw)
+            _, cond_preds = parse_scope_conditions(cond_raw) if cond_raw else ("global", [])
+            all_conds = deduplicate_conditions(scope_preds + cond_preds)
 
             excerpt = raw_lines[line_no - 1].strip()[:240] if line_no <= len(raw_lines) else context[:240]
             invariants.append(
                 AtomicInvariant(
                     concept_key=spec.key,
                     concept_label=spec.label,
-                    scope="global" if scope_raw.lower() in {"all", "default", "global", "全部", "*"} else scope_raw,
+                    scope=norm_scope,
+                    conditions=all_conds,
                     quantity=qty,
                     source=ArtifactSource(
                         path=rel_path,

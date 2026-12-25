@@ -1,4 +1,4 @@
-"""Zero-dependency read-only JSON-RPC 2.0 stdio MCP Server for DriftRadar."""
+"""Zero-dependency read-only JSON-RPC 2.0 stdio MCP Server for DriftRadar v2.0."""
 
 from __future__ import annotations
 
@@ -11,19 +11,20 @@ from typing import Any, Optional, TextIO
 from drift_radar.concepts import ConceptRegistry
 from drift_radar.engine import DriftCompiler
 from drift_radar.interop import build_invariants_manifest
-from drift_radar.models import MediumType, Severity, SEVERITY_RANK
+from drift_radar.models import Severity, SEVERITY_RANK
+from drift_radar.patcher import build_combined_unified_diff
 
 SERVER_NAME = "drift-radar"
-SERVER_VERSION = "1.0.0"
+SERVER_VERSION = "2.0.0"
 PROTOCOL_VERSION = "2024-11-05"
 
 TOOLS: list[dict[str, Any]] = [
     {
         "name": "drift_scan_directory",
         "description": (
-            "Scan a directory of heterogeneous enterprise files (Python, TypeScript/JS, SQL, "
-            "Markdown/PDF policies, YAML/JSON prompts, CSV tables) for cross-medium business "
-            "rule contradictions. Returns compact counts and top findings with file:line provenance."
+            "Scan a directory of heterogeneous enterprise files (Python, TypeScript/JS, Go, Java, SQL, "
+            "OpenAPI, .env, Markdown/PDF/DOCX policies, YAML/JSON prompts, CSV/Excel tables) for "
+            "cross-medium business rule contradictions with Z3 SMT witnesses."
         ),
         "inputSchema": {
             "type": "object",
@@ -41,6 +42,11 @@ TOOLS: list[dict[str, Any]] = [
                     "maximum": 100,
                     "default": 20,
                     "description": "Maximum findings returned to keep agent context compact.",
+                },
+                "open_discovery": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "Enable zero-config offline cross-file concept clustering.",
                 },
             },
             "required": ["target"],
@@ -101,6 +107,25 @@ TOOLS: list[dict[str, Any]] = [
             "required": ["target", "clause_text"],
         },
     },
+    {
+        "name": "drift_generate_patch",
+        "description": (
+            "Generate a read-only `git apply`-compatible unified diff aligning drifting files to "
+            "authoritative business baselines without modifying disk."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "target": {"type": "string", "description": "Directory path to scan."},
+                "open_discovery": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "Enable zero-config offline open-domain clustering.",
+                },
+            },
+            "required": ["target"],
+        },
+    },
 ]
 
 
@@ -122,6 +147,8 @@ def _compact_finding(f) -> dict[str, Any]:
             "value": f.right.quantity.display_compact(),
         },
         "witness": f.witness_summary,
+        "witness_context": f.witness_context,
+        "smt_verified": f.smt_verified,
         "suggested_value": f.patch_suggestions[0].suggested_value if f.patch_suggestions else None,
     }
 
@@ -137,7 +164,6 @@ class DriftRadarMCPServer:
         req_id = req.get("id")
         params = req.get("params") or {}
 
-        # Notifications have no id and require no response
         if req_id is None and method in {"notifications/initialized", "notifications/cancelled"}:
             return None
 
@@ -194,14 +220,17 @@ class DriftRadarMCPServer:
                 raise FileNotFoundError(f"Path not found: {target}")
             min_sev = Severity(str(args.get("min_severity", "low")).lower())
             max_findings = max(1, min(int(args.get("max_findings", 20)), 100))
+            open_disc = bool(args.get("open_discovery", False))
 
-            report = self.compiler.scan(target)
+            compiler = DriftCompiler(open_discovery=open_disc) if open_disc else self.compiler
+            report = compiler.scan(target)
             filtered = [
                 f for f in report.findings if SEVERITY_RANK[f.severity] >= SEVERITY_RANK[min_sev]
             ]
             return {
                 "project_root": report.project_root,
                 "stats": report.stats,
+                "deadlocks": report.deadlocks,
                 "returned_findings": len(filtered[:max_findings]),
                 "truncated": len(filtered) > max_findings,
                 "findings": [_compact_finding(f) for f in filtered[:max_findings]],
@@ -226,6 +255,7 @@ class DriftRadarMCPServer:
                         "id": inv.id,
                         "concept_key": inv.concept_key,
                         "concept_label": inv.concept_label,
+                        "conditions": [c.display() for c in inv.conditions],
                         "display": inv.quantity.display_compact(),
                         "location": inv.source.location_label,
                         "medium": inv.source.medium.value,
@@ -270,7 +300,7 @@ class DriftRadarMCPServer:
                 }
 
             combined = list(baseline_report.invariants) + proposed_invs
-            all_findings = self.compiler._compile_contradictions(combined, registry)
+            all_findings, _ = self.compiler._compile_contradictions(combined, registry)
             touching = [
                 _compact_finding(f)
                 for f in all_findings
@@ -285,6 +315,28 @@ class DriftRadarMCPServer:
                 ],
                 "conflict_count": len(touching),
                 "conflicts": touching,
+            }
+
+        if name == "drift_generate_patch":
+            target = Path(str(args["target"])).resolve()
+            if not target.exists():
+                raise FileNotFoundError(f"Path not found: {target}")
+            open_disc = bool(args.get("open_discovery", False))
+            compiler = DriftCompiler(open_discovery=open_disc, attach_patches=True)
+            report = compiler.scan(target)
+            diff_text = build_combined_unified_diff(report, root_dir=target if target.is_dir() else target.parent)
+            patched_files = sorted(
+                {
+                    ps.target_path
+                    for f in report.findings
+                    for ps in f.patch_suggestions
+                    if ps.auto_applicable
+                }
+            )
+            return {
+                "patched_files": patched_files,
+                "patch_count": len(patched_files),
+                "unified_diff": diff_text,
             }
 
         raise ValueError(f"Unknown tool: {name}")
