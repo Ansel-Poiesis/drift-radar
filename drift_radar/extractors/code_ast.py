@@ -30,6 +30,7 @@ from drift_radar.normalizer import (
     normalize_rate,
     normalize_version,
 )
+from drift_radar.symbol_table import ProjectSymbolTable
 
 AST_COMPARE_OP_MAP: dict[type[ast.cmpop], Operator] = {
     ast.LtE: Operator.LTE,
@@ -64,6 +65,88 @@ def _extract_literal(node: ast.AST) -> Any:
     if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.USub):
         if isinstance(node.operand, ast.Constant) and isinstance(node.operand.value, (int, float)):
             return -node.operand.value
+    return None
+
+
+def _parse_env_default_str(raw: Any) -> Any:
+    if isinstance(raw, (bool, int, float)):
+        return raw
+    if not isinstance(raw, str):
+        return None
+    s = raw.strip()
+    if s.lower() in {"true", "1", "yes", "on"}:
+        return True
+    if s.lower() in {"false", "0", "no", "off"}:
+        return False
+    try:
+        return float(s) if "." in s else int(s)
+    except ValueError:
+        return s
+
+
+def _extract_env_call(node: ast.AST) -> Optional[tuple[str, Any]]:
+    """Extract `(env_key, fallback_literal)` from `int(os.getenv('K', '14'))` or `os.environ.get('K', 14)`."""
+    # Unwrap casts like int(...), float(...), str(...), Decimal(...)
+    if isinstance(node, ast.Call):
+        fn_name = _get_name(node.func)
+        if fn_name in {"int", "float", "Decimal", "bool"} and len(node.args) == 1:
+            inner = _extract_env_call(node.args[0])
+            if inner is not None:
+                k, v = inner
+                if fn_name == "int" and isinstance(v, (int, float, str)):
+                    try:
+                        return k, int(float(str(v)))
+                    except ValueError:
+                        return k, v
+                if fn_name in {"float", "Decimal"} and isinstance(v, (int, float, str)):
+                    try:
+                        return k, float(str(v))
+                    except ValueError:
+                        return k, v
+                return k, v
+
+        # Direct `os.getenv("KEY", "14")` / `os.environ.get("KEY", "14")` / `getenv("KEY", "14")`
+        if fn_name in {"getenv", "get"} and node.args:
+            is_env_call = fn_name == "getenv"
+            if fn_name == "get" and isinstance(node.func, ast.Attribute):
+                parent = _get_name(node.func.value)
+                is_env_call = parent == "environ"
+            if is_env_call:
+                key_lit = _extract_literal(node.args[0])
+                if isinstance(key_lit, str):
+                    default_node: Optional[ast.AST] = node.args[1] if len(node.args) >= 2 else None
+                    if default_node is None:
+                        for kw in node.keywords:
+                            if kw.arg == "default":
+                                default_node = kw.value
+                                break
+                    if default_node is not None:
+                        d_lit = _extract_literal(default_node)
+                        if d_lit is not None:
+                            return key_lit, _parse_env_default_str(d_lit)
+
+    # Pattern: `os.getenv("ALLOW_CUSTOM", "true").lower() == "true"`
+    if isinstance(node, ast.Compare) and len(node.ops) == 1 and isinstance(node.ops[0], ast.Eq) and len(node.comparators) == 1:
+        rhs = _extract_literal(node.comparators[0])
+        if isinstance(rhs, str) and rhs.lower() in {"true", "1", "yes"}:
+            lhs = node.left
+            if isinstance(lhs, ast.Call) and _get_name(lhs.func) == "lower" and isinstance(lhs.func, ast.Attribute):
+                inner = _extract_env_call(lhs.func.value)
+                if inner is not None:
+                    return inner[0], bool(inner[1])
+            inner = _extract_env_call(lhs)
+            if inner is not None:
+                return inner[0], bool(inner[1])
+
+    # Pattern: `os.getenv("K") or "14"`
+    if isinstance(node, ast.BoolOp) and isinstance(node.op, ast.Or) and len(node.values) == 2:
+        first, second = node.values
+        if isinstance(first, ast.Call) and _get_name(first.func) in {"getenv", "get"} and first.args:
+            key_lit = _extract_literal(first.args[0])
+            sec_lit = _extract_literal(second)
+            if isinstance(key_lit, str) and sec_lit is not None:
+                return key_lit, _parse_env_default_str(sec_lit)
+
     return None
 
 
@@ -157,6 +240,7 @@ class CodeASTExtractor(BaseExtractor):
         path: Path,
         root_dir: Path,
         registry: ConceptRegistry,
+        symbol_table: Optional[ProjectSymbolTable] = None,
     ) -> list[AtomicInvariant]:
         source_text = path.read_text(encoding="utf-8-sig")
         lines = source_text.splitlines()
@@ -172,6 +256,19 @@ class CodeASTExtractor(BaseExtractor):
         tax_flags: dict[str, str] = {}
         direction_flags: dict[str, str] = {}
         module_constants: dict[str, Any] = {}
+        imported_symbols: dict[str, tuple[str, str]] = {}  # local_name -> (module_hint, orig_name)
+        imported_modules: dict[str, str] = {}  # alias -> module_name
+
+        # Collect imports for cross-file constant resolution
+        for node in tree.body:
+            if isinstance(node, ast.ImportFrom) and node.module:
+                for alias in node.names:
+                    local = alias.asname or alias.name
+                    imported_symbols[local] = (node.module.split(".")[-1], alias.name)
+            elif isinstance(node, ast.Import):
+                for alias in node.names:
+                    local = alias.asname or alias.name.split(".")[-1]
+                    imported_modules[local] = alias.name.split(".")[-1]
 
         # First pass: collect module-level metadata, companion flags, and scalar constants
         for node in tree.body:
@@ -299,13 +396,24 @@ class CodeASTExtractor(BaseExtractor):
 
             return None
 
-        def _resolve_scalar(node: ast.AST) -> Any:
+        def _resolve_scalar(node: ast.AST) -> tuple[Any, Optional[str]]:
             lit = _extract_literal(node)
             if lit is not None:
-                return lit
-            if isinstance(node, ast.Name) and node.id in module_constants:
-                return module_constants[node.id]
-            return None
+                return lit, None
+            if isinstance(node, ast.Name):
+                if node.id in module_constants:
+                    return module_constants[node.id], None
+                if symbol_table is not None:
+                    mod_hint, orig_name = imported_symbols.get(node.id, (None, node.id))
+                    entry = symbol_table.lookup(orig_name, preferred_module=mod_hint, exclude_path=rel_path)
+                    if entry is not None:
+                        return entry.value, f"跨文件符号解析自 {entry.source_path}:{entry.line_start}"
+            elif isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name) and symbol_table is not None:
+                mod_hint = imported_modules.get(node.value.id, node.value.id)
+                entry = symbol_table.lookup(node.attr, preferred_module=mod_hint, exclude_path=rel_path)
+                if entry is not None:
+                    return entry.value, f"跨文件符号解析自 {entry.source_path}:{entry.line_start}"
+            return None, None
 
         def _extract_compares_in_expr(
             expr: ast.AST,
@@ -327,19 +435,22 @@ class CodeASTExtractor(BaseExtractor):
 
                 left_name = _get_name(sub.left)
                 right_name = _get_name(sub.comparators[0])
-                left_val = _resolve_scalar(sub.left)
-                right_val = _resolve_scalar(sub.comparators[0])
+                left_val, left_note = _resolve_scalar(sub.left)
+                right_val, right_note = _resolve_scalar(sub.comparators[0])
 
                 var_name: Optional[str] = None
                 const_val: Any = None
+                sym_note: Optional[str] = None
                 effective_op = cmp_op
 
                 if left_name and right_val is not None:
                     var_name = left_name
                     const_val = right_val
+                    sym_note = right_note
                 elif right_name and left_val is not None:
                     var_name = right_name
                     const_val = left_val
+                    sym_note = left_note
                     effective_op = FLIPPED_OP_MAP.get(cmp_op, cmp_op)
 
                 if not var_name or const_val is None:
@@ -382,6 +493,7 @@ class CodeASTExtractor(BaseExtractor):
                             ),
                             extraction_method="ast_compare",
                             confidence=0.92,
+                            notes=sym_note,
                         )
                     )
 
@@ -503,7 +615,7 @@ class CodeASTExtractor(BaseExtractor):
                                 field_desc = d_val
                     for kw in value_node.keywords:
                         if kw.arg in PYDANTIC_FIELD_BOUNDS:
-                            bound_val = _extract_literal(kw.value)
+                            bound_val, bound_note = _resolve_scalar(kw.value)
                             if bound_val is None:
                                 continue
                             if kw.arg in {"ge", "gt"} and isinstance(bound_val, (int, float)) and bound_val <= 0:
@@ -532,11 +644,45 @@ class CodeASTExtractor(BaseExtractor):
                                             effective_date=effective_date,
                                         ),
                                         extraction_method="ast_pydantic_field",
+                                        notes=bound_note,
                                     )
                                 )
                     continue
 
-                # Case B: Direct scalar constant assignment
+                # Case B: os.getenv / os.environ.get fallback default
+                env_pair = _extract_env_call(value_node)
+                if env_pair is not None:
+                    env_key, env_default = env_pair
+                    inferred_op = spec.default_operator
+                    lowered = target_name.lower()
+                    if lowered.startswith("max_") or lowered.endswith("_limit"):
+                        inferred_op = Operator.LTE
+                    elif lowered.startswith("min_"):
+                        inferred_op = Operator.GTE
+                    qty = _build_quantity(spec, target_name, env_default, inferred_op, excerpt)
+                    if qty:
+                        invariants.append(
+                            AtomicInvariant(
+                                concept_key=spec.key,
+                                concept_label=spec.label,
+                                quantity=qty,
+                                source=ArtifactSource(
+                                    path=rel_path,
+                                    medium=MediumType.CODE,
+                                    line_start=lineno,
+                                    line_end=end_lineno,
+                                    symbol=f"{scope_prefix}{target_name} (env:{env_key})",
+                                    excerpt=excerpt,
+                                    doc_version=doc_version,
+                                    effective_date=effective_date,
+                                ),
+                                extraction_method="ast_env_default",
+                                notes=f"环境变量 {env_key} 代码默认回退值",
+                            )
+                        )
+                    continue
+
+                # Case C: Direct scalar constant assignment
                 lit = _extract_literal(value_node)
                 if lit is None:
                     continue

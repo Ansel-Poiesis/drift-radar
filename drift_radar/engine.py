@@ -28,9 +28,17 @@ from drift_radar.smt_solver import (
     detect_concept_deadlocks,
     solve_smt_conflict,
 )
+from drift_radar.suppressions import (
+    apply_suppressions,
+    load_ledger_suppressions,
+    scan_inline_suppressions,
+)
+from drift_radar.symbol_table import ProjectSymbolTable
 
 IGNORED_DIRS = {
     ".git",
+    ".github",
+    ".driftradar",
     ".references",
     "__pycache__",
     ".pytest_cache",
@@ -40,13 +48,24 @@ IGNORED_DIRS = {
     "venv",
     "dist",
     "build",
+    "coverage",
     ".mypy_cache",
+    "runs",
 }
 
 IGNORED_FILES = {
     ".driftradar.yaml",
     ".driftradar.yml",
+    ".driftradar-ignore.yaml",
+    ".driftradar-ignore.yml",
     "pyproject.toml",
+    "package-lock.json",
+    "pnpm-lock.yaml",
+    "tsconfig.json",
+    "metrics.json",
+    "manifest.json",
+    "eval_report.json",
+    "eval_report.md",
 }
 
 MEDIUM_AUTHORITY: dict[MediumType, int] = {
@@ -58,7 +77,9 @@ MEDIUM_AUTHORITY: dict[MediumType, int] = {
 
 METHOD_PRIORITY: dict[str, int] = {
     "ast_constant": 1,
+    "ast_env_default": 1,
     "ts_constant": 1,
+    "ts_env_default": 1,
     "go_constant": 1,
     "java_constant": 1,
     "env_config": 1,
@@ -136,13 +157,33 @@ class DriftCompiler:
         if target_dir.is_file():
             return [target_dir]
 
+        import fnmatch
+        import yaml as _yaml
+
+        exclude_globs: list[str] = []
+        for cfg_name in (".driftradar.yaml", ".driftradar.yml"):
+            cfg_p = target_dir / cfg_name
+            if cfg_p.is_file():
+                try:
+                    data = _yaml.safe_load(cfg_p.read_text(encoding="utf-8-sig")) or {}
+                    raw_ex = data.get("exclude", [])
+                    if isinstance(raw_ex, list):
+                        exclude_globs = [str(g).strip() for g in raw_ex if str(g).strip()]
+                except Exception:
+                    pass
+                break
+
         files: list[Path] = []
         for path in sorted(target_dir.rglob("*")):
             if not path.is_file():
                 continue
-            if any(part in IGNORED_DIRS for part in path.relative_to(target_dir).parts[:-1]):
+            rel = path.relative_to(target_dir)
+            if any(part in IGNORED_DIRS for part in rel.parts[:-1]):
                 continue
             if path.name.lower() in IGNORED_FILES:
+                continue
+            rel_posix = rel.as_posix()
+            if exclude_globs and any(fnmatch.fnmatch(rel_posix, g) for g in exclude_globs):
                 continue
             if self.extractor_registry.find_extractor(path) is not None:
                 files.append(path)
@@ -154,6 +195,7 @@ class DriftCompiler:
         registry = self.concept_registry or ConceptRegistry.for_project(root_dir)
 
         files = self.discover_files(target_path)
+        symbol_table = ProjectSymbolTable.build(files, root_dir)
         all_invariants: list[AtomicInvariant] = []
         artifacts: list[ArtifactSummary] = []
 
@@ -162,7 +204,10 @@ class DriftCompiler:
             extractor = self.extractor_registry.find_extractor(file_path)
             if extractor is None:
                 continue
-            extracted = extractor.extract(file_path, root_dir, registry)
+            try:
+                extracted = extractor.extract(file_path, root_dir, registry, symbol_table=symbol_table)  # type: ignore[call-arg]
+            except TypeError:
+                extracted = extractor.extract(file_path, root_dir, registry)
             if self.discoverer is not None and file_path.suffix.lower() not in binary_exts:
                 raw_text = file_path.read_text(encoding="utf-8-sig", errors="replace")
                 rel_p = file_path.relative_to(root_dir).as_posix()
@@ -222,6 +267,12 @@ class DriftCompiler:
 
         findings, deadlocks = self._compile_contradictions(all_invariants, registry)
 
+        # Apply expiring ledger + inline suppressions (expired rules automatically re-trigger!)
+        suppression_rules = load_ledger_suppressions(root_dir) + scan_inline_suppressions(files, root_dir)
+        findings, suppressed_findings, expired_suppressions = apply_suppressions(findings, suppression_rules)
+        for idx, f in enumerate(findings, start=1):
+            f.id = f"DRF-{idx:03d}"
+
         if self.attach_patches and findings:
             try:
                 from drift_radar.patcher import enrich_findings_with_patches
@@ -234,6 +285,8 @@ class DriftCompiler:
             "artifacts_scanned": len(artifacts),
             "invariants_extracted": len(all_invariants),
             "findings_total": len(findings),
+            "suppressed_total": len(suppressed_findings),
+            "expired_suppressions": len(expired_suppressions),
             "deadlocks_total": len(deadlocks),
             "smt_verified": sum(1 for f in findings if f.smt_verified),
             "critical": sum(1 for f in findings if f.severity == Severity.CRITICAL),
@@ -249,10 +302,12 @@ class DriftCompiler:
         return ScanReport(
             project_root=root_dir.as_posix(),
             generated_at=datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-            engine_version="2.0.0",
+            engine_version="2.1.0",
             artifacts=artifacts,
             invariants=all_invariants,
             findings=findings,
+            suppressed_findings=suppressed_findings,
+            expired_suppressions=expired_suppressions,
             deadlocks=deadlocks,
             stats=stats,
         )

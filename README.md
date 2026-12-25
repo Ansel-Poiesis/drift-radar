@@ -31,10 +31,10 @@ Unit tests pass. Type checks pass. Linters stay green. **DriftRadar catches all 
 
 ---
 
-## Core Capabilities (v2.0)
+## Core Capabilities (v2.1)
 
-- **11 Heterogeneous Enterprise Media (True AST + Graceful Fallback)**
-  - **Code & Contracts**: Python `ast`, TypeScript/TSX/JavaScript (`tree-sitter`), Go (`tree-sitter`), Java (`tree-sitter` + `@Max/@DecimalMax`), SQL DDL (`sqlglot` AST + compound `CHECK`), OpenAPI 3.x / Swagger, `.env` configs.
+- **11 Heterogeneous Enterprise Media (True AST + Cross-File Symbols + Graceful Fallback)**
+  - **Code & Contracts**: Python `ast` (incl. `os.getenv` / `os.environ.get` defaults & cross-file `import` propagation), TypeScript/TSX/JavaScript (`tree-sitter` AST + Zod + `process.env` fallbacks + ES imports), Go (`tree-sitter`), Java (`tree-sitter` + `@Max/@DecimalMax`), SQL DDL (`sqlglot` AST + compound `CHECK`), OpenAPI 3.x / Swagger, `.env` configs.
   - **Docs, Prompts & Tables**: Markdown / Plain Text, PDF (`pymupdf`), Word (`.docx`), Agent YAML/JSON Prompts & Tool Schemas (exact YAML physical line numbers), CSV/TSV & multi-sheet Excel (`.xlsx`).
 - **Deterministic Bilingual Normalization**
   - Converts `万元/千元/元/分`, `calendar days / business days / weeks / months / hours / minutes`, `0.05 vs 5%`, `tax_inclusive vs tax_exclusive`, `before vs after`, `ALLOW vs FORBID`, and semver `v2.4 vs v1.8` with **zero LLM arithmetic hallucination**.
@@ -50,6 +50,11 @@ Unit tests pass. Type checks pass. Linters stay green. **DriftRadar catches all 
 - **Actionable `git apply` Alignment Patches**
   - `--patch-out alignment.diff` synthesizes an aggregated, canonical-anchored Unified Diff that passes `git apply --check`.
   - `--apply --dry-run` previews safe edits; `--apply` writes atomically (`tmp + fsync + os.replace`) with line-drift protection.
+- **Interactive Local Web Workbench & Z3 Counterexample Sandbox (`drift-radar serve`)**
+  - Zero-build FastAPI workbench for scanning local repos or drag-and-drop multi-file checks, testing hypothetical business inputs live against every medium in the **Z3 Counterexample Sandbox**, signing off expiring waivers, and previewing/applying unified diffs.
+- **Expiring Suppressions & SQLite Drift Trends**
+  - Inline waivers (`# driftradar: ignore <concept> expires=YYYY-MM-DD reason="..."`) and `.driftradar-ignore.yaml` ledger with automatic re-alerting upon expiration.
+  - WAL-backed `.driftradar/history.db` snapshots (`--record`) and `drift-radar trend` delta tracking (newly introduced vs resolved vs persisting drifts).
 - **Enterprise CI & Agent-Native MCP**
   - **OASIS SARIF 2.1.0** (`--sarif-out`) with dual-file `locations` + `relatedLocations` for GitHub Code Scanning.
   - **PR Incremental Diff Mode** (`--diff origin/main...HEAD`) + **PR Markdown Comment** (`--pr-comment-out`).
@@ -100,9 +105,21 @@ drift-radar scan . --diff HEAD~1..HEAD --fail-on high
 drift-radar scan ./my-repo --apply --dry-run
 git apply alignment.diff
 
-# 6. Reproduce the 5-scenario enterprise benchmark
+# 6. Launch the interactive local Web workbench & Z3 Counterexample Sandbox
+drift-radar serve ./my-repo --port 8785
+
+# 7. Track drift history over time and manage expiring waivers
+drift-radar scan ./my-repo --record
+drift-radar trend ./my-repo
+drift-radar suppress add refund.window_days --target ./my-repo --expires 2027-03-31 --reason "Q1 migration waiver"
+
+# 8. Reproduce the 5-scenario enterprise benchmark
 drift-radar benchmark
 ```
+
+### Interactive Z3 Counterexample Sandbox (`drift-radar serve`)
+
+![DriftRadar v2.1 Z3 Counterexample Sandbox](docs/assets/workbench-sandbox.png)
 
 ---
 

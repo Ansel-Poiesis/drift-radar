@@ -237,9 +237,11 @@ class ScanReport(BaseModel):
 
     project_root: str
     generated_at: str
-    engine_version: str = "2.0.0"
+    engine_version: str = "2.1.0"
     artifacts: list[ArtifactSummary] = Field(default_factory=list)
     invariants: list[AtomicInvariant] = Field(default_factory=list)
     findings: list[ContradictionFinding] = Field(default_factory=list)
+    suppressed_findings: list[dict[str, Any]] = Field(default_factory=list)
+    expired_suppressions: list[dict[str, Any]] = Field(default_factory=list)
     deadlocks: list[dict[str, Any]] = Field(default_factory=list)
     stats: dict[str, int] = Field(default_factory=dict)

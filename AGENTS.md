@@ -22,6 +22,14 @@ python -B -X utf8 -m drift_radar demo
 python -B -X utf8 -m drift_radar init examples/acme_refund_case
 python -B -X utf8 -m drift_radar scan examples/acme_refund_case --patch-out .runtime/fix.diff
 
+# 启动本地交互式 Web 工作台（扫仓 / 拖拽体检 / Z3 试算沙盒 / 豁免签收 / 漂移趋势）
+python -B -X utf8 -m drift_radar serve examples/acme_refund_case --port 8785
+
+# 记录 SQLite 漂移趋势与管理带到期日豁免
+python -B -X utf8 -m drift_radar scan examples/acme_refund_case --record
+python -B -X utf8 -m drift_radar trend examples/acme_refund_case
+python -B -X utf8 -m drift_radar suppress list examples/acme_refund_case
+
 # 运行企业 Benchmark 评测
 python -B -X utf8 -m drift_radar.benchmark
 

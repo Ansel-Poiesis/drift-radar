@@ -1,6 +1,6 @@
 <div align="center">
 
-# DriftRadar v2.0
+# DriftRadar v2.1
 
 **跨介质企业业务不变量与“自相矛盾”编译器**
 
@@ -29,10 +29,10 @@
 
 ---
 
-## 核心能力（v2.0）
+## 核心能力（v2.1）
 
-- **11 类企业异构介质真 AST / 结构化提取（保留优雅降级）**
-  - **代码与契约**：Python `ast`、TypeScript / TSX / JS（`tree-sitter` 真 AST + Zod）、Go（`tree-sitter`）、Java（`tree-sitter` + `@Max/@DecimalMax` 注解）、SQL DDL（`sqlglot` AST + 复合 `CHECK`）、OpenAPI 3.x / Swagger、`.env` 运行配置。
+- **11 类企业异构介质真 AST + 跨文件符号与环境变量解析（保留优雅降级）**
+  - **代码与契约**：Python `ast`（含 `os.getenv` / `os.environ.get` 默认回退与跨文件 `import` 常量传播）、TypeScript / TSX / JS（`tree-sitter` 真 AST + Zod + `process.env` 默认回退与跨文件导入）、Go（`tree-sitter`）、Java（`tree-sitter` + `@Max/@DecimalMax` 注解）、SQL DDL（`sqlglot` AST + 复合 `CHECK`）、OpenAPI 3.x / Swagger、`.env` 运行配置。
   - **制度、提示词与表格**：Markdown / 纯文本、PDF（`pymupdf`）、Word（`.docx` 段落与表格）、Agent YAML/JSON Prompt & Tool Schema（`yaml.compose` 精确物理行号）、CSV/TSV 与多 Sheet Excel（`.xlsx`）。
 - **确定性中英双语单位、口径与极性归一化**
   - 统一换算 `万元/千元/元/分`、`自然日/工作日/周/月/小时/分钟`、`小数/百分比`、`含税/不含税`、`提前/延后`、`允许/禁止`、`v2.4 vs v1.8` —— **零大模型算术幻觉**。
@@ -48,6 +48,11 @@
 - **可直接 `git apply` 的自动对齐补丁**
   - `--patch-out alignment.diff` 按权威基线锚点自动生成聚合 Unified Diff，实测通过 `git apply --check`；
   - 支持 `--apply --dry-run` 预演与 `--apply` 同目录原子写回（`tmp + fsync + os.replace` + 源行指纹防误改）。
+- **本地交互式 Web 工作台与 Z3 反例试算沙盒（`drift-radar serve`）**
+  - 零前端构建 FastAPI 工作台，支持扫仓或直接拖拽上传法务 PDF/Word + 财务 Excel/CSV + 代码/Prompt 即时体检；内置 **Z3 反例试算沙盒**，实时输入客户层级与数值当场展示各介质放行/拒绝分裂矩阵。
+- **带到期日豁免台账与 SQLite 漂移趋势**
+  - 支持行内注释豁免（`# driftradar: ignore ... expires=2027-03-31`）与 `.driftradar-ignore.yaml`，到期后 CI 自动恢复告警杜绝永久静默；
+  - 支持 `--record` 写入 WAL 模式 `.driftradar/history.db` 并通过 `drift-radar trend` 追踪新增、已修复与持续存量漂移。
 - **企业 CI 与 Agent 原生 MCP**
   - 导出 **OASIS SARIF 2.1.0**（双文件 `locations` + `relatedLocations` 直挂 GitHub Code Scanning）、PR 增量扫描 `--diff HEAD~1..HEAD`、PR 评审 Markdown 评论 `--pr-comment-out`、以及 `invariants.v1.json` 跨项目契约；
   - 零依赖只读 `stdio` MCP Server（`drift-radar mcp`），暴露 5 个紧凑工具（含只读 `drift_generate_patch`）。
@@ -97,10 +102,22 @@ python -B -X utf8 -m drift_radar scan . --diff HEAD~1..HEAD --fail-on high
 python -B -X utf8 -m drift_radar scan ./my-repo --apply --dry-run
 git apply .runtime/alignment.diff
 
-# 6. 运行 5 场景企业 Benchmark 与全量自动化单测
+# 6. 启动本地交互式 Web 工作台与 Z3 反例试算沙盒
+python -B -X utf8 -m drift_radar serve examples/acme_refund_case --port 8785
+
+# 7. 记录 SQLite 漂移历史并管理带到期日的豁免台账
+python -B -X utf8 -m drift_radar scan ./my-repo --record
+python -B -X utf8 -m drift_radar trend ./my-repo
+python -B -X utf8 -m drift_radar suppress add refund.window_days --target ./my-repo --expires 2027-03-31 --reason "老客迁移期特批"
+
+# 8. 运行 5 场景企业 Benchmark 与全量自动化单测
 python -B -X utf8 -m drift_radar benchmark
 python -B -X utf8 -m unittest discover -s tests -v
 ```
+
+### Z3 反例交互试算沙盒实机界面
+
+![DriftRadar v2.1 Z3 反例交互试算沙盒](docs/assets/workbench-sandbox.png)
 
 ---
 

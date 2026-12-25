@@ -1,0 +1,1286 @@
+"""Zero-build interactive HTML/CSS/JS workbench served by `drift-radar serve`.
+
+Designed to high editorial & tool-craft standards:
+  - Warm paper canvas (#f6f5f0), sharp typographic hierarchy, tabular numerals, zero CDN links
+  - No middot separators, no left accent stripes, no nested cards, no emoji icons
+  - Signature interaction: live Z3 Counterexample Sandbox comparing every medium side-by-side
+"""
+
+from __future__ import annotations
+
+import html
+import json
+
+
+def render_workbench_html(*, default_target: str, capabilities: dict[str, bool]) -> str:
+    target_attr = html.escape(default_target, quote=True)
+    caps_json = json.dumps(capabilities, ensure_ascii=False)
+    cap_labels = [
+        ("Z3 SMT", capabilities.get("z3_smt", False)),
+        ("Tree-sitter", capabilities.get("tree_sitter", False)),
+        ("SQL AST", capabilities.get("sqlglot", False)),
+        ("Excel", capabilities.get("excel", False)),
+        ("Word", capabilities.get("word", False)),
+        ("PDF", capabilities.get("pdf", False)),
+    ]
+    cap_pills = "".join(
+        f'<span class="cap-pill {"on" if ok else "off"}">{html.escape(name)}</span>'
+        for name, ok in cap_labels
+    )
+
+    return f"""<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>DriftRadar 跨介质不变量工作台</title>
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%2317171a'/%3E%3Ccircle cx='16' cy='16' r='9' fill='none' stroke='%23f6f5f0' stroke-width='2.2'/%3E%3Ccircle cx='16' cy='16' r='3.5' fill='%23ef4444'/%3E%3C/svg%3E">
+  <style>
+    :root {{
+      --bg: #f6f5f0;
+      --surface: #ffffff;
+      --surface-alt: #f0efe8;
+      --border: #dfded5;
+      --border-strong: #c6c4b8;
+      --ink: #17171a;
+      --ink-2: #46464f;
+      --ink-3: #6c6c75;
+      --accent: #1d4ed8;
+      --accent-soft: #eff6ff;
+      --crit-fg: #991b1b;
+      --crit-bg: #fef2f2;
+      --crit-bd: #fecaca;
+      --high-fg: #9a3412;
+      --high-bg: #fff7ed;
+      --high-bd: #fed7aa;
+      --ok-fg: #166534;
+      --ok-bg: #f0fdf4;
+      --ok-bd: #bbf7d0;
+    }}
+    * {{ box-sizing: border-box; }}
+    html, body {{
+      margin: 0;
+      padding: 0;
+      background: var(--bg);
+      color: var(--ink);
+      font-family: "Segoe UI", "PingFang SC", "Microsoft YaHei UI", -apple-system, sans-serif;
+      font-size: 15px;
+      line-height: 1.65;
+      -webkit-font-smoothing: antialiased;
+    }}
+    .mono {{
+      font-family: "Cascadia Code", "JetBrains Mono", Consolas, ui-monospace, monospace;
+      font-size: 13.5px;
+    }}
+    .num {{ font-variant-numeric: tabular-nums; }}
+    .shell {{
+      max-width: 1220px;
+      margin: 0 auto;
+      padding: 28px 28px 72px;
+    }}
+    .header {{
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      align-items: baseline;
+      gap: 16px;
+      padding-bottom: 16px;
+      border-bottom: 1px solid var(--border-strong);
+      margin-bottom: 20px;
+    }}
+    .brand {{
+      display: flex;
+      align-items: baseline;
+      gap: 12px;
+    }}
+    .brand h1 {{
+      margin: 0;
+      font-size: 24px;
+      line-height: 1.2;
+      font-weight: 650;
+      letter-spacing: -0.015em;
+    }}
+    .version-tag {{
+      font-size: 13px;
+      color: var(--ink-2);
+      padding: 2px 8px;
+      border-radius: 999px;
+      background: var(--surface-alt);
+      border: 1px solid var(--border);
+    }}
+    .cap-row {{
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+    }}
+    .cap-pill {{
+      font-size: 12.5px;
+      padding: 2px 8px;
+      border-radius: 5px;
+      border: 1px solid var(--border);
+      background: var(--surface);
+      color: var(--ink-2);
+    }}
+    .cap-pill.on {{
+      color: var(--ok-fg);
+      background: var(--ok-bg);
+      border-color: var(--ok-bd);
+    }}
+    .cap-pill.off {{
+      color: var(--ink-3);
+      background: var(--surface-alt);
+    }}
+    .scan-bar {{
+      display: flex;
+      flex-wrap: wrap;
+      gap: 10px;
+      align-items: center;
+      margin-bottom: 16px;
+    }}
+    .target-input {{
+      flex: 1 1 360px;
+      min-width: 240px;
+      height: 40px;
+      padding: 0 12px;
+      border: 1px solid var(--border-strong);
+      border-radius: 7px;
+      background: var(--surface);
+      color: var(--ink);
+      font-size: 14px;
+    }}
+    .target-input:focus {{
+      outline: 2px solid var(--accent);
+      outline-offset: 1px;
+    }}
+    .toggle-label {{
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      height: 40px;
+      padding: 0 12px;
+      border: 1px solid var(--border);
+      border-radius: 7px;
+      background: var(--surface);
+      font-size: 14px;
+      color: var(--ink-2);
+      cursor: pointer;
+      white-space: nowrap;
+      user-select: none;
+    }}
+    .btn {{
+      appearance: none;
+      height: 40px;
+      padding: 0 16px;
+      border-radius: 7px;
+      border: 1px solid var(--border-strong);
+      background: var(--surface);
+      color: var(--ink);
+      font-size: 14.5px;
+      font-weight: 550;
+      cursor: pointer;
+      white-space: nowrap;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      transition: background-color 120ms ease, border-color 120ms ease;
+    }}
+    .btn:hover {{ background: var(--surface-alt); }}
+    .btn:disabled {{ opacity: 0.55; cursor: not-allowed; }}
+    .btn.primary {{
+      background: var(--ink);
+      color: #ffffff;
+      border-color: var(--ink);
+    }}
+    .btn.primary:hover {{ background: #2d2d34; }}
+    .btn.danger {{
+      background: var(--crit-bg);
+      color: var(--crit-fg);
+      border-color: var(--crit-bd);
+    }}
+    .btn.small {{
+      height: 32px;
+      padding: 0 11px;
+      font-size: 13.5px;
+    }}
+    .drop-zone {{
+      border: 1px dashed var(--border-strong);
+      border-radius: 8px;
+      background: var(--surface);
+      padding: 12px 16px;
+      margin-bottom: 18px;
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      align-items: center;
+      gap: 12px;
+      color: var(--ink-2);
+      font-size: 14px;
+    }}
+    .drop-zone.dragover {{
+      border-color: var(--accent);
+      background: var(--accent-soft);
+      color: var(--ink);
+    }}
+    .status-toast {{
+      display: none;
+      padding: 10px 14px;
+      border-radius: 7px;
+      margin-bottom: 16px;
+      font-size: 14px;
+      border: 1px solid var(--border);
+      background: var(--surface);
+    }}
+    .status-toast.show {{ display: block; }}
+    .status-toast.error {{
+      background: var(--crit-bg);
+      border-color: var(--crit-bd);
+      color: var(--crit-fg);
+    }}
+    .status-toast.ok {{
+      background: var(--ok-bg);
+      border-color: var(--ok-bd);
+      color: var(--ok-fg);
+    }}
+    .kpi-grid {{
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(165px, 1fr));
+      gap: 12px;
+      margin-bottom: 18px;
+    }}
+    .kpi {{
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 14px 16px;
+    }}
+    .kpi-label {{
+      font-size: 13.5px;
+      color: var(--ink-2);
+      margin-bottom: 4px;
+    }}
+    .kpi-value {{
+      font-size: 28px;
+      line-height: 1.15;
+      font-weight: 650;
+      font-variant-numeric: tabular-nums;
+    }}
+    .kpi-value.crit {{ color: var(--crit-fg); }}
+    .kpi-value.ok {{ color: var(--ok-fg); }}
+    .nav-tabs {{
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      border-bottom: 1px solid var(--border-strong);
+      margin-bottom: 20px;
+      padding-bottom: 10px;
+    }}
+    .tab-btn {{
+      appearance: none;
+      height: 36px;
+      padding: 0 14px;
+      border-radius: 6px;
+      border: 1px solid transparent;
+      background: transparent;
+      color: var(--ink-2);
+      font-size: 14.5px;
+      font-weight: 550;
+      cursor: pointer;
+      white-space: nowrap;
+    }}
+    .tab-btn:hover {{ background: var(--surface-alt); color: var(--ink); }}
+    .tab-btn.active {{
+      background: var(--ink);
+      color: #ffffff;
+    }}
+    .tab-pane {{ display: none; }}
+    .tab-pane.active {{ display: block; }}
+    .alert-panel {{
+      background: var(--crit-bg);
+      border: 1px solid var(--crit-bd);
+      border-radius: 8px;
+      padding: 14px 18px;
+      margin-bottom: 18px;
+      color: var(--crit-fg);
+    }}
+    .alert-panel.warn {{
+      background: var(--high-bg);
+      border-color: var(--high-bd);
+      color: var(--high-fg);
+    }}
+    .alert-title {{
+      font-weight: 650;
+      margin-bottom: 6px;
+    }}
+    .alert-list {{
+      margin: 0;
+      padding-left: 18px;
+      font-size: 14.5px;
+    }}
+    .filter-bar {{
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      align-items: center;
+      gap: 10px;
+      margin-bottom: 16px;
+    }}
+    .filter-pills {{
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+    }}
+    .pill-btn {{
+      height: 34px;
+      padding: 0 12px;
+      border-radius: 6px;
+      border: 1px solid var(--border-strong);
+      background: var(--surface);
+      color: var(--ink-2);
+      font-size: 13.5px;
+      cursor: pointer;
+      white-space: nowrap;
+    }}
+    .pill-btn.active {{
+      background: var(--ink);
+      color: #ffffff;
+      border-color: var(--ink);
+    }}
+    .search-box {{
+      height: 34px;
+      min-width: 220px;
+      padding: 0 10px;
+      border: 1px solid var(--border-strong);
+      border-radius: 6px;
+      background: var(--surface);
+      font-size: 14px;
+    }}
+    .finding {{
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 9px;
+      padding: 18px 20px;
+      margin-bottom: 14px;
+    }}
+    .finding-top {{
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      align-items: flex-start;
+      gap: 10px;
+      margin-bottom: 10px;
+    }}
+    .finding-head {{
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px;
+    }}
+    .finding-head h3 {{
+      margin: 0;
+      font-size: 16.5px;
+      line-height: 1.3;
+      font-weight: 650;
+    }}
+    .badge {{
+      display: inline-block;
+      padding: 2px 8px;
+      border-radius: 5px;
+      font-size: 12.5px;
+      font-weight: 600;
+      white-space: nowrap;
+    }}
+    .sev-critical {{ background: var(--crit-bg); color: var(--crit-fg); border: 1px solid var(--crit-bd); }}
+    .sev-high {{ background: var(--high-bg); color: var(--high-fg); border: 1px solid var(--high-bd); }}
+    .sev-medium {{ background: #fefce8; color: #854d0e; border: 1px solid #fde68a; }}
+    .sev-low {{ background: #f4f4f5; color: #3f3f46; border: 1px solid #d4d4d8; }}
+    .badge-muted {{ background: var(--surface-alt); color: var(--ink-2); border: 1px solid var(--border); }}
+    .witness-box {{
+      background: #fefce8;
+      border: 1px solid #fde68a;
+      border-radius: 7px;
+      padding: 9px 12px;
+      margin: 10px 0 12px;
+      font-size: 14px;
+      color: #713f12;
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      align-items: center;
+    }}
+    .witness-box.unsat {{
+      background: var(--crit-bg);
+      border-color: var(--crit-bd);
+      color: var(--crit-fg);
+    }}
+    .evidence-grid {{
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 12px;
+      margin: 12px 0;
+    }}
+    @media (max-width: 820px) {{
+      .evidence-grid {{ grid-template-columns: 1fr; }}
+    }}
+    .evidence-col {{
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: 7px;
+      padding: 12px 14px;
+    }}
+    .ev-head {{
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 8px;
+      margin-bottom: 6px;
+    }}
+    .ev-val {{
+      font-size: 17px;
+      font-weight: 650;
+      margin-bottom: 4px;
+    }}
+    .ev-code {{
+      margin: 8px 0 0;
+      padding: 8px 10px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 5px;
+      white-space: pre-wrap;
+      word-break: break-word;
+      font-family: "Cascadia Code", "JetBrains Mono", Consolas, monospace;
+      font-size: 13px;
+      line-height: 1.55;
+    }}
+    .finding-actions {{
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      align-items: center;
+      margin-top: 12px;
+      padding-top: 12px;
+      border-top: 1px solid var(--border);
+    }}
+    .diff-view {{
+      margin: 10px 0 0;
+      padding: 12px 14px;
+      background: #18181b;
+      color: #f4f4f5;
+      border-radius: 7px;
+      overflow-x: auto;
+      font-family: "Cascadia Code", "JetBrains Mono", Consolas, monospace;
+      font-size: 13px;
+      line-height: 1.55;
+      white-space: pre;
+    }}
+    /* Z3 Counterexample Sandbox */
+    .sandbox-grid {{
+      display: grid;
+      grid-template-columns: 340px minmax(0, 1fr);
+      gap: 18px;
+      align-items: start;
+    }}
+    @media (max-width: 900px) {{
+      .sandbox-grid {{ grid-template-columns: 1fr; }}
+    }}
+    .panel {{
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 9px;
+      padding: 18px 20px;
+    }}
+    .panel h2 {{
+      margin: 0 0 14px;
+      font-size: 17px;
+      font-weight: 650;
+    }}
+    .field-group {{
+      margin-bottom: 14px;
+    }}
+    .field-group label {{
+      display: block;
+      font-size: 13.5px;
+      font-weight: 550;
+      color: var(--ink-2);
+      margin-bottom: 5px;
+    }}
+    .field-control {{
+      width: 100%;
+      height: 38px;
+      padding: 0 10px;
+      border: 1px solid var(--border-strong);
+      border-radius: 6px;
+      background: var(--surface);
+      color: var(--ink);
+      font-size: 14.5px;
+    }}
+    .range-row {{
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }}
+    .range-row input[type="range"] {{ flex: 1; }}
+    .range-row input[type="number"] {{ width: 104px; }}
+    .verdict-banner {{
+      padding: 12px 16px;
+      border-radius: 7px;
+      font-weight: 600;
+      margin-bottom: 14px;
+      border: 1px solid var(--border);
+      background: var(--surface-alt);
+    }}
+    .verdict-banner.split {{
+      background: var(--crit-bg);
+      border-color: var(--crit-bd);
+      color: var(--crit-fg);
+    }}
+    .verdict-banner.aligned {{
+      background: var(--ok-bg);
+      border-color: var(--ok-bd);
+      color: var(--ok-fg);
+    }}
+    table.data-table {{
+      width: 100%;
+      border-collapse: collapse;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      overflow: hidden;
+    }}
+    table.data-table th, table.data-table td {{
+      padding: 10px 12px;
+      border-bottom: 1px solid var(--border);
+      text-align: left;
+      font-size: 14px;
+      vertical-align: top;
+    }}
+    table.data-table th {{
+      background: var(--surface-alt);
+      font-weight: 600;
+      color: var(--ink-2);
+      white-space: nowrap;
+    }}
+    .nowrap {{ white-space: nowrap; }}
+    table.data-table tr:last-child td {{ border-bottom: none; }}
+    .verdict-pill {{
+      display: inline-block;
+      padding: 2px 9px;
+      border-radius: 5px;
+      font-size: 13px;
+      font-weight: 650;
+      white-space: nowrap;
+    }}
+    .v-allow {{ background: var(--ok-bg); color: var(--ok-fg); border: 1px solid var(--ok-bd); }}
+    .v-reject {{ background: var(--crit-bg); color: var(--crit-fg); border: 1px solid var(--crit-bd); }}
+    .v-na {{ background: var(--surface-alt); color: var(--ink-3); border: 1px solid var(--border); }}
+    .trend-chart {{
+      width: 100%;
+      height: 190px;
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: 7px;
+      margin-bottom: 16px;
+    }}
+    .empty {{
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 28px;
+      text-align: center;
+      color: var(--ink-2);
+    }}
+    .modal-backdrop {{
+      display: none;
+      position: fixed;
+      inset: 0;
+      background: rgba(23, 23, 26, 0.42);
+      align-items: center;
+      justify-content: center;
+      z-index: 50;
+    }}
+    .modal-backdrop.open {{ display: flex; }}
+    .modal-card {{
+      width: 440px;
+      max-width: 92vw;
+      background: var(--surface);
+      border: 1px solid var(--border-strong);
+      border-radius: 10px;
+      padding: 20px 22px;
+    }}
+    .modal-actions {{
+      display: flex;
+      justify-content: flex-end;
+      gap: 8px;
+      margin-top: 16px;
+    }}
+  </style>
+</head>
+<body>
+  <main class="shell">
+    <header class="header">
+      <div class="brand">
+        <h1>DriftRadar 工作台</h1>
+        <span class="version-tag mono">v2.1.0</span>
+      </div>
+      <div class="cap-row" aria-label="引擎能力探针">
+        {cap_pills}
+      </div>
+    </header>
+
+    <section class="scan-bar" aria-label="扫描目录控制">
+      <input type="text" id="target-input" class="target-input mono" value="{target_attr}" placeholder="输入待扫描本地目录路径">
+      <label class="toggle-label">
+        <input type="checkbox" id="open-discovery-toggle">
+        <span>零配置开放域聚类</span>
+      </label>
+      <button type="button" class="btn primary" id="scan-btn">立即扫描</button>
+    </section>
+
+    <section class="drop-zone" id="drop-zone" aria-label="多文件拖拽体检区">
+      <span>将制度文档（MD / PDF / DOCX）、表格（CSV / XLSX）、代码（Py / TS / Go / Java / SQL）或 Prompt YAML 拖到此处即可即时体检</span>
+      <div>
+        <input type="file" id="file-picker" multiple style="display:none">
+        <button type="button" class="btn small" id="pick-files-btn">选择多文件上传</button>
+      </div>
+    </section>
+
+    <div class="status-toast" id="toast" role="status" aria-live="polite"></div>
+
+    <section class="kpi-grid" id="kpi-grid" aria-label="核心指标">
+      <div class="kpi"><div class="kpi-label">扫描介质</div><div class="kpi-value num" id="kpi-media">-</div></div>
+      <div class="kpi"><div class="kpi-label">抽取不变量</div><div class="kpi-value num" id="kpi-invs">-</div></div>
+      <div class="kpi"><div class="kpi-label">活跃矛盾</div><div class="kpi-value num" id="kpi-findings">-</div></div>
+      <div class="kpi"><div class="kpi-label">严重阻塞</div><div class="kpi-value num crit" id="kpi-critical">-</div></div>
+      <div class="kpi"><div class="kpi-label">Z3 SMT 证实</div><div class="kpi-value num" id="kpi-smt">-</div></div>
+      <div class="kpi"><div class="kpi-label">已签收豁免</div><div class="kpi-value num ok" id="kpi-suppressed">-</div></div>
+    </section>
+
+    <nav class="nav-tabs" aria-label="工作区切换">
+      <button type="button" class="tab-btn active" data-tab="findings">冲突证据台</button>
+      <button type="button" class="tab-btn" data-tab="sandbox">Z3 反例试算沙盒</button>
+      <button type="button" class="tab-btn" data-tab="patches">对齐补丁与写回</button>
+      <button type="button" class="tab-btn" data-tab="trend">漂移趋势与豁免台账</button>
+    </nav>
+
+    <!-- Tab 1: Findings -->
+    <section class="tab-pane active" id="pane-findings">
+      <div id="deadlock-slot"></div>
+      <div id="expired-slot"></div>
+      <div class="filter-bar">
+        <div class="filter-pills" id="sev-pills">
+          <button type="button" class="pill-btn active" data-sev="all">全部</button>
+          <button type="button" class="pill-btn" data-sev="critical">Critical</button>
+          <button type="button" class="pill-btn" data-sev="high">High</button>
+          <button type="button" class="pill-btn" data-sev="medium">Medium</button>
+        </div>
+        <input type="search" id="finding-search" class="search-box" placeholder="按概念、文件名或反例筛选">
+      </div>
+      <div id="findings-container"></div>
+    </section>
+
+    <!-- Tab 2: Z3 Counterexample Sandbox -->
+    <section class="tab-pane" id="pane-sandbox">
+      <div class="sandbox-grid">
+        <div class="panel">
+          <h2>试算参数</h2>
+          <div class="field-group">
+            <label for="sb-concept">业务概念</label>
+            <select id="sb-concept" class="field-control"></select>
+          </div>
+          <div class="field-group" id="sb-num-group">
+            <label for="sb-value">模拟输入值（<span id="sb-unit-label">数值</span>）</label>
+            <div class="range-row">
+              <input type="range" id="sb-range" min="0" max="10000" step="1" value="3500">
+              <input type="number" id="sb-value" class="field-control num" value="3500" step="any">
+            </div>
+          </div>
+          <div class="field-group">
+            <label for="sb-tier">客户层级（customer_tier）</label>
+            <select id="sb-tier" class="field-control">
+              <option value="any">不限定（任意层级）</option>
+              <option value="vip">vip（尊享 / 大客户）</option>
+              <option value="enterprise">enterprise（企业版）</option>
+              <option value="pro">pro（专业版）</option>
+              <option value="standard">standard（普通 / 标准版）</option>
+            </select>
+          </div>
+          <div class="field-group">
+            <label for="sb-phase">合同阶段（contract_phase）</label>
+            <select id="sb-phase" class="field-control">
+              <option value="any">不限定（任意阶段）</option>
+              <option value="first_year">first_year（首年 / 首次开通）</option>
+              <option value="renewal">renewal（续约 / 老客）</option>
+            </select>
+          </div>
+          <button type="button" class="btn primary" id="sb-run-btn" style="width:100%">实时试算各介质裁决</button>
+        </div>
+
+        <div class="panel">
+          <h2>跨介质裁决对照</h2>
+          <div class="verdict-banner" id="sb-banner">选择概念并输入业务参数，观察各介质是否分裂</div>
+          <div id="sb-results"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Tab 3: Patches -->
+    <section class="tab-pane" id="pane-patches">
+      <div class="panel">
+        <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:10px;margin-bottom:14px;">
+          <h2 style="margin:0;">聚合 Unified Diff（git apply 就绪）</h2>
+          <div style="display:flex;flex-wrap:wrap;gap:8px;">
+            <button type="button" class="btn small" id="copy-diff-btn">复制补丁</button>
+            <button type="button" class="btn small" id="download-diff-btn">下载 alignment.diff</button>
+            <button type="button" class="btn small" id="dry-apply-btn">预演应用（Dry Run）</button>
+            <button type="button" class="btn small danger" id="real-apply-btn">原子写回对齐</button>
+          </div>
+        </div>
+        <div id="patch-feedback"></div>
+        <pre class="diff-view" id="patch-diff-box">尚无自动补丁。</pre>
+      </div>
+    </section>
+
+    <!-- Tab 4: Trend & Suppressions -->
+    <section class="tab-pane" id="pane-trend">
+      <div class="panel" style="margin-bottom:18px;">
+        <h2>历史漂移趋势（SQLite 快照）</h2>
+        <div id="trend-chart-wrap"></div>
+        <div id="trend-delta-wrap"></div>
+      </div>
+      <div class="panel">
+        <h2>已签收豁免台账（.driftradar-ignore.yaml）</h2>
+        <div id="ledger-wrap"></div>
+      </div>
+    </section>
+  </main>
+
+  <!-- Suppression sign-off modal -->
+  <div class="modal-backdrop" id="sup-modal" role="dialog" aria-modal="true" aria-labelledby="sup-modal-title">
+    <div class="modal-card">
+      <h2 id="sup-modal-title" style="margin:0 0 12px;font-size:18px;">签收临时豁免</h2>
+      <div class="field-group">
+        <label>概念键</label>
+        <input type="text" id="sup-concept" class="field-control mono" readonly>
+      </div>
+      <div class="field-group">
+        <label>限定文件（留空则匹配全部文件）</label>
+        <input type="text" id="sup-path" class="field-control mono">
+      </div>
+      <div class="field-group">
+        <label>到期日期（过期后 CI 自动恢复告警）</label>
+        <input type="date" id="sup-expires" class="field-control" value="2027-03-31">
+      </div>
+      <div class="field-group">
+        <label>豁免原因</label>
+        <input type="text" id="sup-reason" class="field-control" placeholder="例如：法务特批老客户迁移缓冲期">
+      </div>
+      <div class="modal-actions">
+        <button type="button" class="btn small" id="sup-cancel-btn">取消</button>
+        <button type="button" class="btn small primary" id="sup-confirm-btn">确认写入台账</button>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    const CAPABILITIES = {caps_json};
+    const CONFLICT_LABELS = {{
+      value_conflict: '数值阈值冲突',
+      polarity_conflict: '极性方向冲突',
+      unit_basis_conflict: '单位口径冲突',
+      version_drift: '版本滞后'
+    }};
+    const MEDIUM_LABELS = {{
+      code: '代码 Code',
+      doc: '制度 Doc',
+      prompt: '提示词 Prompt',
+      table: '表格 Table'
+    }};
+    function fmtQty(q) {{
+      if (!q) return '';
+      if (q.dimension === 'boolean') return q.operator === 'allow' ? '允许 (ALLOW)' : '禁止 (FORBID)';
+      if (q.dimension === 'version') return q.version_tuple ? 'v' + q.version_tuple.join('.') : q.raw_value;
+      const unitMap = {{ calendar_day: '自然日', business_day: '工作日', cny: '元 (CNY)', percent: '%', count: '次' }};
+      const u = unitMap[q.canonical_unit] || q.canonical_unit || '';
+      const num = typeof q.value === 'number' ? Number(q.value).toLocaleString('en-US', {{ maximumFractionDigits: 2 }}) : q.raw_value;
+      const body = u === '%' ? (num + '%') : (u ? (num + ' ' + u) : num);
+      const tags = [];
+      if (q.basis === 'tax_inclusive') tags.push('含税');
+      else if (q.basis === 'tax_exclusive') tags.push('不含税');
+      if (q.polarity === 'before') tags.push('提前');
+      else if (q.polarity === 'after') tags.push('延后');
+      return q.operator + ' ' + body + (tags.length ? ' [' + tags.join(', ') + ']' : '');
+    }}
+    let currentBundle = null;
+    let activeSev = 'all';
+
+    function esc(s) {{
+      return String(s == null ? '' : s)
+        .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+    }}
+
+    function showToast(msg, kind) {{
+      const el = document.getElementById('toast');
+      el.textContent = msg;
+      el.className = 'status-toast show ' + (kind || '');
+    }}
+
+    function clearToast() {{
+      const el = document.getElementById('toast');
+      el.className = 'status-toast';
+    }}
+
+    // Tabs
+    document.querySelectorAll('.tab-btn').forEach(btn => {{
+      btn.addEventListener('click', () => {{
+        document.querySelectorAll('.tab-btn').forEach(b => b.classList.remove('active'));
+        document.querySelectorAll('.tab-pane').forEach(p => p.classList.remove('active'));
+        btn.classList.add('active');
+        document.getElementById('pane-' + btn.dataset.tab).classList.add('active');
+      }});
+    }});
+
+    async function runScan() {{
+      const btn = document.getElementById('scan-btn');
+      const target = document.getElementById('target-input').value.trim();
+      const openDiscovery = document.getElementById('open-discovery-toggle').checked;
+      if (!target) return;
+      btn.disabled = true;
+      btn.textContent = '编译中...';
+      clearToast();
+      try {{
+        const resp = await fetch('/api/scan', {{
+          method: 'POST',
+          headers: {{ 'Content-Type': 'application/json' }},
+          body: JSON.stringify({{ target, open_discovery: openDiscovery, record_history: true }})
+        }});
+        const data = await resp.json();
+        if (!resp.ok) throw new Error(data.detail || '扫描失败');
+        renderBundle(data);
+      }} catch (err) {{
+        showToast(err.message || String(err), 'error');
+      }} finally {{
+        btn.disabled = false;
+        btn.textContent = '立即扫描';
+      }}
+    }}
+
+    async function uploadFiles(fileList) {{
+      if (!fileList || !fileList.length) return;
+      const form = new FormData();
+      for (const f of fileList) form.append('files', f);
+      form.append('open_discovery', document.getElementById('open-discovery-toggle').checked ? 'true' : 'false');
+      showToast('正在编译上传的 ' + fileList.length + ' 个文件...', '');
+      try {{
+        const resp = await fetch('/api/upload-scan', {{ method: 'POST', body: form }});
+        const data = await resp.json();
+        if (!resp.ok) throw new Error(data.detail || '上传扫描失败');
+        renderBundle(data);
+        showToast('已完成 ' + fileList.length + ' 个上传文件的跨介质编译', 'ok');
+      }} catch (err) {{
+        showToast(err.message || String(err), 'error');
+      }}
+    }}
+
+    function renderBundle(bundle) {{
+      currentBundle = bundle;
+      const report = bundle.report;
+      const st = report.stats || {{}};
+
+      document.getElementById('kpi-media').textContent = st.artifacts_scanned ?? 0;
+      document.getElementById('kpi-invs').textContent = st.invariants_extracted ?? 0;
+      document.getElementById('kpi-findings').textContent = st.findings_total ?? 0;
+      document.getElementById('kpi-critical').textContent = st.critical ?? 0;
+      document.getElementById('kpi-smt').textContent = st.smt_verified ?? 0;
+      document.getElementById('kpi-suppressed').textContent = st.suppressed_total ?? 0;
+
+      renderDeadlocksAndExpired(report);
+      renderFindings(report);
+      populateSandboxConcepts(report);
+      renderPatches(bundle);
+      renderTrendAndLedger(bundle);
+    }}
+
+    function renderDeadlocksAndExpired(report) {{
+      const dlSlot = document.getElementById('deadlock-slot');
+      if (report.deadlocks && report.deadlocks.length) {{
+        dlSlot.innerHTML = '<div class="alert-panel"><div class="alert-title">Z3 SMT 形式化死锁告警（' + report.deadlocks.length + '）</div><ul class="alert-list">' +
+          report.deadlocks.map(d => '<li>' + esc(d.summary) + '</li>').join('') + '</ul></div>';
+      }} else {{
+        dlSlot.innerHTML = '';
+      }}
+
+      const expSlot = document.getElementById('expired-slot');
+      if (report.expired_suppressions && report.expired_suppressions.length) {{
+        expSlot.innerHTML = '<div class="alert-panel warn"><div class="alert-title">已过期豁免提醒（' + report.expired_suppressions.length + ' 条已自动恢复告警）</div><ul class="alert-list">' +
+          report.expired_suppressions.map(e => '<li>' + esc(e.id) + ' ' + esc(e.concept_key) + '（到期日 ' + esc(e.expires) + '）' + esc(e.reason) + '</li>').join('') + '</ul></div>';
+      }} else {{
+        expSlot.innerHTML = '';
+      }}
+    }}
+
+    function renderFindings(report) {{
+      const wrap = document.getElementById('findings-container');
+      const q = (document.getElementById('finding-search').value || '').trim().toLowerCase();
+      const items = (report.findings || []).filter(f => {{
+        const okSev = activeSev === 'all' || f.severity === activeSev;
+        const blob = (f.id + ' ' + f.concept_key + ' ' + f.title + ' ' + f.left.source.path + ' ' + f.right.source.path + ' ' + (f.witness_summary || '')).toLowerCase();
+        return okSev && (!q || blob.indexOf(q) !== -1);
+      }});
+
+      if (!items.length) {{
+        wrap.innerHTML = '<div class="empty">当前筛选条件下无跨介质业务矛盾。</div>';
+        return;
+      }}
+
+      const isEph = currentBundle && currentBundle.is_ephemeral;
+      wrap.innerHTML = items.map(f => {{
+        const wHtml = f.witness_summary
+          ? '<div class="witness-box ' + (f.interval_disjoint ? 'unsat' : '') + '"><strong>' + (f.smt_verified ? 'Z3 SMT 反例见证' : '反例见证') + '</strong><span>' + esc(f.witness_summary) + '</span></div>'
+          : '';
+        const diffHtml = f.unified_diff
+          ? '<details style="margin-top:8px;"><summary style="cursor:pointer;color:var(--accent);font-size:13.5px;font-weight:550;">查看对齐补丁 Diff</summary><pre class="diff-view">' + esc(f.unified_diff) + '</pre></details>'
+          : '';
+        const leftLoc = f.left.source.path + ':' + f.left.source.line_start;
+        const rightLoc = f.right.source.path + ':' + f.right.source.line_start;
+        return `
+          <article class="finding">
+            <div class="finding-top">
+              <div class="finding-head">
+                <span class="mono">${{esc(f.id)}}</span>
+                <span class="badge sev-${{esc(f.severity)}}">${{esc(f.severity.toUpperCase())}}</span>
+                <span class="badge badge-muted">${{esc(CONFLICT_LABELS[f.conflict_type] || f.conflict_type)}}</span>
+                <h3>${{esc(f.title)}}</h3>
+              </div>
+              <span class="badge badge-muted mono">${{esc(f.concept_key)}}</span>
+            </div>
+            <p style="margin:0 0 6px;color:var(--ink-2);">${{esc(f.summary)}}</p>
+            ${{wHtml}}
+            <div class="evidence-grid">
+              <div class="evidence-col">
+                <div class="ev-head">
+                  <span class="badge badge-muted">${{esc(MEDIUM_LABELS[f.left.source.medium] || f.left.source.medium)}}</span>
+                  <span class="mono" style="color:var(--ink-2);">${{esc(leftLoc)}}</span>
+                </div>
+                <div class="ev-val">${{esc(fmtQty(f.left.quantity))}}</div>
+                <pre class="ev-code">${{esc(f.left.source.excerpt)}}</pre>
+              </div>
+              <div class="evidence-col">
+                <div class="ev-head">
+                  <span class="badge badge-muted">${{esc(MEDIUM_LABELS[f.right.source.medium] || f.right.source.medium)}}</span>
+                  <span class="mono" style="color:var(--ink-2);">${{esc(rightLoc)}}</span>
+                </div>
+                <div class="ev-val">${{esc(fmtQty(f.right.quantity))}}</div>
+                <pre class="ev-code">${{esc(f.right.source.excerpt)}}</pre>
+              </div>
+            </div>
+            ${{diffHtml}}
+            <div class="finding-actions">
+              <button type="button" class="btn small" onclick="jumpToSandbox('${{esc(f.concept_key)}}', ${{f.witness_value != null ? f.witness_value : 'null'}})">在 Z3 沙盒中试算</button>
+              ${{!isEph ? `<button type="button" class="btn small" onclick="openSuppressModal('${{esc(f.concept_key)}}', '${{esc(f.right.source.path)}}')">签收临时豁免</button>` : ''}}
+            </div>
+          </article>
+        `;
+      }}).join('');
+    }}
+
+    function populateSandboxConcepts(report) {{
+      const sel = document.getElementById('sb-concept');
+      const map = new Map();
+      (report.invariants || []).forEach(inv => {{
+        if (inv.concept_key === 'policy.version') return;
+        if (!map.has(inv.concept_key)) {{
+          map.set(inv.concept_key, {{ label: inv.concept_label, dimension: inv.quantity.dimension, values: [] }});
+        }}
+        const v = inv.quantity.comparable_value ?? inv.quantity.value;
+        if (typeof v === 'number') map.get(inv.concept_key).values.push(v);
+      }});
+      const prev = sel.value;
+      sel.innerHTML = Array.from(map.entries()).map(([k, info]) =>
+        '<option value="' + esc(k) + '">' + esc(info.label) + ' (' + esc(k) + ')</option>'
+      ).join('');
+      if (prev && map.has(prev)) sel.value = prev;
+      syncSandboxRangeFromConcept();
+      if (sel.value) runSandbox();
+    }}
+
+    function syncSandboxRangeFromConcept(overrideVal) {{
+      if (!currentBundle) return;
+      const key = document.getElementById('sb-concept').value;
+      const invs = (currentBundle.report.invariants || []).filter(i => i.concept_key === key);
+      if (!invs.length) return;
+      const dim = invs[0].quantity.dimension;
+      const numGroup = document.getElementById('sb-num-group');
+      if (dim === 'boolean') {{
+        numGroup.style.display = 'none';
+        return;
+      }}
+      numGroup.style.display = 'block';
+      const unitMap = {{ currency: '元 (CNY)', duration: '自然日', rate: '%', count: '次' }};
+      document.getElementById('sb-unit-label').textContent = unitMap[dim] || dim;
+
+      const vals = invs.map(i => i.quantity.comparable_value ?? i.quantity.value).filter(v => typeof v === 'number');
+      const maxV = vals.length ? Math.max(...vals) : 100;
+      const minV = vals.length ? Math.min(...vals) : 0;
+      const rangeMax = Math.max(10, Math.ceil(maxV * 1.4));
+      const rangeEl = document.getElementById('sb-range');
+      const numEl = document.getElementById('sb-value');
+      rangeEl.min = 0;
+      rangeEl.max = rangeMax;
+      rangeEl.step = dim === 'rate' ? '0.5' : '1';
+      const initVal = overrideVal != null ? overrideVal : Math.round((minV + maxV) / 2);
+      rangeEl.value = initVal;
+      numEl.value = initVal;
+    }}
+
+    function jumpToSandbox(conceptKey, witnessVal) {{
+      document.querySelector('[data-tab="sandbox"]').click();
+      const sel = document.getElementById('sb-concept');
+      sel.value = conceptKey;
+      syncSandboxRangeFromConcept(witnessVal);
+      runSandbox();
+    }}
+
+    async function runSandbox() {{
+      if (!currentBundle) return;
+      const concept_key = document.getElementById('sb-concept').value;
+      if (!concept_key) return;
+      const numGroup = document.getElementById('sb-num-group');
+      const input_value = numGroup.style.display === 'none' ? null : Number(document.getElementById('sb-value').value);
+      const context = {{}};
+      const tier = document.getElementById('sb-tier').value;
+      const phase = document.getElementById('sb-phase').value;
+      if (tier !== 'any') context.customer_tier = tier;
+      if (phase !== 'any') context.contract_phase = phase;
+
+      try {{
+        const resp = await fetch('/api/sandbox/evaluate', {{
+          method: 'POST',
+          headers: {{ 'Content-Type': 'application/json' }},
+          body: JSON.stringify({{
+            concept_key,
+            input_value,
+            context,
+            target: currentBundle.is_ephemeral ? null : document.getElementById('target-input').value.trim(),
+            open_discovery: document.getElementById('open-discovery-toggle').checked
+          }})
+        }});
+        const data = await resp.json();
+        if (!resp.ok) throw new Error(data.detail || '试算失败');
+
+        const banner = document.getElementById('sb-banner');
+        banner.textContent = data.summary;
+        banner.className = 'verdict-banner ' + (data.divergence ? 'split' : 'aligned');
+
+        const rows = (data.verdicts || []).map(v => {{
+          const cls = v.decision === 'allow' ? 'v-allow' : (v.decision === 'reject' ? 'v-reject' : 'v-na');
+          const lbl = v.decision === 'allow' ? '放行 ALLOW' : (v.decision === 'reject' ? '拒绝 REJECT' : '不适用 N/A');
+          const scopeCell = v.decision === 'not_applicable' ? v.detail : (v.conditions || '全局');
+          return `<tr>
+            <td class="mono nowrap">${{esc(v.location)}}</td>
+            <td class="nowrap">${{esc(MEDIUM_LABELS[v.medium] || v.medium)}}</td>
+            <td class="mono nowrap">${{esc(v.rule_display)}}</td>
+            <td>${{esc(scopeCell)}}</td>
+            <td class="nowrap"><span class="verdict-pill ${{cls}}">${{lbl}}</span></td>
+          </tr>`;
+        }}).join('');
+        document.getElementById('sb-results').innerHTML = `
+          <table class="data-table">
+            <thead><tr><th>源码定位</th><th>介质</th><th>规则约束</th><th>适用条件</th><th>裁决</th></tr></thead>
+            <tbody>${{rows}}</tbody>
+          </table>
+        `;
+      }} catch (err) {{
+        showToast(err.message || String(err), 'error');
+      }}
+    }}
+
+    function renderPatches(bundle) {{
+      const diffBox = document.getElementById('patch-diff-box');
+      diffBox.textContent = (bundle.unified_diff && bundle.unified_diff.trim()) ? bundle.unified_diff : '当前扫描无需自动对齐补丁。';
+      const disabled = !!bundle.is_ephemeral || !(bundle.unified_diff && bundle.unified_diff.trim());
+      document.getElementById('dry-apply-btn').disabled = disabled;
+      document.getElementById('real-apply-btn').disabled = disabled;
+    }}
+
+    function renderTrendAndLedger(bundle) {{
+      const trend = bundle.trend || {{ runs: [] }};
+      const chartWrap = document.getElementById('trend-chart-wrap');
+      const deltaWrap = document.getElementById('trend-delta-wrap');
+      const runs = trend.runs || [];
+
+      if (!runs.length) {{
+        chartWrap.innerHTML = '<div class="empty">尚无 SQLite 历史快照（对本地目录执行扫描后自动记录）。</div>';
+        deltaWrap.innerHTML = '';
+      }} else {{
+        const maxVal = Math.max(1, ...runs.map(r => r.findings_total));
+        const w = 720, h = 160, pad = 26;
+        const stepX = runs.length > 1 ? (w - pad * 2) / (runs.length - 1) : 0;
+        const ptsAll = runs.map((r, i) => `${{pad + i * stepX}},${{h - pad - (r.findings_total / maxVal) * (h - pad * 2)}}`).join(' ');
+        const ptsCrit = runs.map((r, i) => `${{pad + i * stepX}},${{h - pad - (r.critical / maxVal) * (h - pad * 2)}}`).join(' ');
+        const dots = runs.map((r, i) => {{
+          const cx = pad + i * stepX;
+          const cy = h - pad - (r.findings_total / maxVal) * (h - pad * 2);
+          return `<circle cx="${{cx}}" cy="${{cy}}" r="4" fill="#17171a"><title>#${{r.id}} 总计 ${{r.findings_total}} / Critical ${{r.critical}}</title></circle>`;
+        }}).join('');
+        chartWrap.innerHTML = `
+          <svg viewBox="0 0 ${{w}} ${{h}}" class="trend-chart" role="img" aria-label="历史矛盾趋势折线">
+            <polyline fill="none" stroke="#17171a" stroke-width="2.2" points="${{ptsAll}}"></polyline>
+            <polyline fill="none" stroke="#b91c1c" stroke-width="2" stroke-dasharray="5 4" points="${{ptsCrit}}"></polyline>
+            ${{dots}}
+          </svg>
+        `;
+        const d = trend.delta;
+        if (d) {{
+          deltaWrap.innerHTML = `<p style="margin:0;color:var(--ink-2);">最近两次对比（Run #${{d.from_run_id}} → #${{d.to_run_id}}）：新增 <strong>${{d.newly_introduced.length}}</strong> 处，已修复 <strong>${{d.resolved.length}}</strong> 处，持续存量 <strong>${{d.persisting_count}}</strong> 处。</p>`;
+        }} else {{
+          deltaWrap.innerHTML = `<p style="margin:0;color:var(--ink-2);">已记录 ${{runs.length}} 次扫描快照，再次扫描后将自动计算增量漂移差分。</p>`;
+        }}
+      }}
+
+      const ledgerWrap = document.getElementById('ledger-wrap');
+      const rules = bundle.ledger_suppressions || [];
+      if (!rules.length) {{
+        ledgerWrap.innerHTML = '<div class="empty">当前目录未配置 .driftradar-ignore.yaml 豁免项。</div>';
+      }} else {{
+        ledgerWrap.innerHTML = `
+          <table class="data-table">
+            <thead><tr><th>编号</th><th>概念键</th><th>路径范围</th><th>到期日</th><th>原因</th><th>操作</th></tr></thead>
+            <tbody>
+              ${{rules.map(r => `<tr>
+                <td class="mono">${{esc(r.id)}}</td>
+                <td class="mono">${{esc(r.concept_key)}}</td>
+                <td class="mono">${{esc(r.path || '*')}}</td>
+                <td class="mono">${{esc(r.expires || '无期限')}}</td>
+                <td>${{esc(r.reason)}}</td>
+                <td><button type="button" class="btn small" onclick="undoSuppression('${{esc(r.id)}}')">撤销</button></td>
+              </tr>`).join('')}}
+            </tbody>
+          </table>
+        `;
+      }}
+    }}
+
+    // Suppression modal
+    function openSuppressModal(conceptKey, path) {{
+      document.getElementById('sup-concept').value = conceptKey;
+      document.getElementById('sup-path').value = path || '';
+      document.getElementById('sup-reason').value = '';
+      document.getElementById('sup-modal').classList.add('open');
+    }}
+    document.getElementById('sup-cancel-btn').addEventListener('click', () => {{
+      document.getElementById('sup-modal').classList.remove('open');
+    }});
+    document.getElementById('sup-confirm-btn').addEventListener('click', async () => {{
+      const payload = {{
+        target: document.getElementById('target-input').value.trim(),
+        concept_key: document.getElementById('sup-concept').value.trim(),
+        path: document.getElementById('sup-path').value.trim() || null,
+        expires: document.getElementById('sup-expires').value || null,
+        reason: document.getElementById('sup-reason').value.trim() || '经评审临时豁免',
+        open_discovery: document.getElementById('open-discovery-toggle').checked
+      }};
+      try {{
+        const resp = await fetch('/api/suppressions/add', {{
+          method: 'POST',
+          headers: {{ 'Content-Type': 'application/json' }},
+          body: JSON.stringify(payload)
+        }});
+        const data = await resp.json();
+        if (!resp.ok) throw new Error(data.detail || '写入豁免失败');
+        document.getElementById('sup-modal').classList.remove('open');
+        renderBundle(data);
+        showToast('已签收豁免 ' + data.added_rule.id + ' 并重新编译', 'ok');
+      }} catch (err) {{
+        showToast(err.message || String(err), 'error');
+      }}
+    }});
+
+    async function undoSuppression(supId) {{
+      const target = encodeURIComponent(document.getElementById('target-input').value.trim());
+      const openDisc = document.getElementById('open-discovery-toggle').checked;
+      try {{
+        const resp = await fetch(`/api/suppressions/${{encodeURIComponent(supId)}}?target=${{target}}&open_discovery=${{openDisc}}`, {{ method: 'DELETE' }});
+        const data = await resp.json();
+        if (!resp.ok) throw new Error(data.detail || '撤销失败');
+        renderBundle(data);
+        showToast('已撤销豁免 ' + supId + '，冲突已恢复监控', 'ok');
+      }} catch (err) {{
+        showToast(err.message || String(err), 'error');
+      }}
+    }}
+
+    // Patch actions
+    async function applyPatches(dryRun) {{
+      if (!dryRun && !confirm('确认将自动对齐补丁原子写回目标文件？建议先使用 Dry Run 预演。')) return;
+      try {{
+        const resp = await fetch('/api/patch/apply', {{
+          method: 'POST',
+          headers: {{ 'Content-Type': 'application/json' }},
+          body: JSON.stringify({{
+            target: document.getElementById('target-input').value.trim(),
+            dry_run: dryRun,
+            open_discovery: document.getElementById('open-discovery-toggle').checked
+          }})
+        }});
+        const data = await resp.json();
+        if (!resp.ok) throw new Error(data.detail || '补丁操作失败');
+        const r = data.apply_result;
+        document.getElementById('patch-feedback').innerHTML =
+          `<div class="verdict-banner aligned" style="margin-bottom:12px;">${{r.dry_run ? '预演结果（未修改磁盘）' : '原子写回完成'}}：涉及 ${{r.files_modified.length}} 个文件，生效 ${{r.edits_applied}} 处，跳过 ${{r.edits_skipped}} 处。</div>`;
+        if (!dryRun) renderBundle(data);
+      }} catch (err) {{
+        showToast(err.message || String(err), 'error');
+      }}
+    }}
+
+    document.getElementById('scan-btn').addEventListener('click', runScan);
+    document.getElementById('pick-files-btn').addEventListener('click', () => document.getElementById('file-picker').click());
+    document.getElementById('file-picker').addEventListener('change', e => uploadFiles(e.target.files));
+
+    const dropZone = document.getElementById('drop-zone');
+    dropZone.addEventListener('dragover', e => {{ e.preventDefault(); dropZone.classList.add('dragover'); }});
+    dropZone.addEventListener('dragleave', () => dropZone.classList.remove('dragover'));
+    dropZone.addEventListener('drop', e => {{ e.preventDefault(); dropZone.classList.remove('dragover'); uploadFiles(e.dataTransfer.files); }});
+
+    document.querySelectorAll('#sev-pills .pill-btn').forEach(btn => {{
+      btn.addEventListener('click', () => {{
+        document.querySelectorAll('#sev-pills .pill-btn').forEach(b => b.classList.remove('active'));
+        btn.classList.add('active');
+        activeSev = btn.dataset.sev;
+        if (currentBundle) renderFindings(currentBundle.report);
+      }});
+    }});
+    document.getElementById('finding-search').addEventListener('input', () => {{
+      if (currentBundle) renderFindings(currentBundle.report);
+    }});
+
+    document.getElementById('sb-concept').addEventListener('change', () => {{ syncSandboxRangeFromConcept(); runSandbox(); }});
+    document.getElementById('sb-range').addEventListener('input', e => {{ document.getElementById('sb-value').value = e.target.value; runSandbox(); }});
+    document.getElementById('sb-value').addEventListener('input', e => {{ document.getElementById('sb-range').value = e.target.value; runSandbox(); }});
+    document.getElementById('sb-tier').addEventListener('change', runSandbox);
+    document.getElementById('sb-phase').addEventListener('change', runSandbox);
+    document.getElementById('sb-run-btn').addEventListener('click', runSandbox);
+
+    document.getElementById('copy-diff-btn').addEventListener('click', async () => {{
+      const txt = document.getElementById('patch-diff-box').textContent || '';
+      await navigator.clipboard.writeText(txt);
+      showToast('已复制 Unified Diff 到剪贴板', 'ok');
+    }});
+    document.getElementById('download-diff-btn').addEventListener('click', () => {{
+      const txt = document.getElementById('patch-diff-box').textContent || '';
+      const blob = new Blob([txt], {{ type: 'text/x-diff' }});
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url; a.download = 'alignment.diff';
+      document.body.appendChild(a); a.click(); a.remove();
+      URL.revokeObjectURL(url);
+    }});
+    document.getElementById('dry-apply-btn').addEventListener('click', () => applyPatches(true));
+    document.getElementById('real-apply-btn').addEventListener('click', () => applyPatches(false));
+
+    // Initial auto-scan on load
+    runScan();
+  </script>
+</body>
+</html>
+"""

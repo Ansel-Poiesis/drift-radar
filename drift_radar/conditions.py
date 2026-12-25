@@ -22,7 +22,12 @@ TIER_SYNONYMS: dict[str, str] = {
     "金卡": "vip",
     "铂金": "vip",
     "黑金": "vip",
+    "private_enterprise": "private_enterprise",
+    "私有化旗舰版": "private_enterprise",
+    "私有化版": "private_enterprise",
     "enterprise": "enterprise",
+    "企业专享版": "enterprise",
+    "专享版": "enterprise",
     "企业版": "enterprise",
     "企业客户": "enterprise",
     "旗舰版": "enterprise",
@@ -34,6 +39,8 @@ TIER_SYNONYMS: dict[str, str] = {
     "basic": "standard",
     "regular": "standard",
     "normal": "standard",
+    "标准 saas 版": "standard",
+    "标准saas版": "standard",
     "标准版": "standard",
     "普通": "standard",
     "普通用户": "standard",
@@ -283,7 +290,7 @@ def extract_text_conditions(text: str, *, include_order_type: bool = False) -> l
                 if canon not in matched_tiers:
                     matched_tiers.append(canon)
         else:
-            if token in text:
+            if token in lowered:
                 if canon not in matched_tiers:
                     matched_tiers.append(canon)
     if len(matched_tiers) == 1:

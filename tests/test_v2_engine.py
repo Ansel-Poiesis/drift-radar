@@ -326,7 +326,7 @@ class TestV2Engine(unittest.TestCase):
 
         report = DriftCompiler().scan(demo_dir)
         md = build_pr_comment_markdown(report)
-        self.assertIn("DriftRadar v2.0.0", md)
+        self.assertIn("DriftRadar v2.", md)
         self.assertIn("```diff", md)
         self.assertIn("Z3 SMT verified", md)
 

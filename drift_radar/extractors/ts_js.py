@@ -35,6 +35,7 @@ from drift_radar.normalizer import (
     normalize_rate,
     normalize_version,
 )
+from drift_radar.symbol_table import ProjectSymbolTable
 
 # Regex fallbacks (used when tree-sitter packages are not installed)
 TS_CONST_RE = re.compile(
@@ -262,8 +263,37 @@ def _ts_consequence_is_rejection(node, source_bytes: bytes) -> bool:
     return False
 
 
+_TS_ENV_FALLBACK_RE = re.compile(
+    r"(?:process\.env|import\.meta\.env)\.(?P<env>[A-Za-z_][A-Za-z0-9_]*)\s*(?:\?\?|\|\|)\s*(?P<val>true|false|'[^']*'|\"[^\"]*\"|-?\d+(?:[_\d]*)(?:\.\d+)?)"
+)
+_TS_IMPORT_RE = re.compile(
+    r"import\s+\{([^}]+)\}\s+from\s+['\"]([^'\"]+)['\"]"
+)
+
+
+def _extract_ts_env_fallback(val_node, source_bytes: bytes) -> Optional[tuple[str, bool | float | str]]:
+    """Extract `(env_key, fallback_val)` from `Number(process.env.X ?? 14)` or `process.env.X || '14'`."""
+    if val_node is None:
+        return None
+    raw = _node_text(val_node, source_bytes)
+    if "process.env" not in raw and "import.meta.env" not in raw:
+        return None
+    m = _TS_ENV_FALLBACK_RE.search(raw)
+    if not m:
+        return None
+    lit = _parse_literal(m.group("val"))
+    if isinstance(lit, str):
+        # Convert numeric string defaults like `"14"` inside `Number(...)` or `parseInt(...)`
+        parsed_num = _parse_literal(lit)
+        if parsed_num is not None:
+            lit = parsed_num
+    if lit is None:
+        return None
+    return m.group("env"), lit
+
+
 class TypeScriptCodeExtractor(BaseExtractor):
-    """Extract business constants, object configs, Zod bounds, and guards from TS/JS files."""
+    """Extract business constants, object configs, Zod bounds, env fallbacks, and guards from TS/JS files."""
 
     medium = MediumType.CODE
     supported_extensions = (".ts", ".tsx", ".js", ".mjs", ".cjs")
@@ -273,6 +303,7 @@ class TypeScriptCodeExtractor(BaseExtractor):
         path: Path,
         root_dir: Path,
         registry: ConceptRegistry,
+        symbol_table: Optional[ProjectSymbolTable] = None,
     ) -> list[AtomicInvariant]:
         text = path.read_text(encoding="utf-8-sig")
         lines = text.splitlines()
@@ -280,7 +311,7 @@ class TypeScriptCodeExtractor(BaseExtractor):
 
         parser = _get_ts_parser(path.suffix.lower())
         if parser is not None:
-            return self._extract_treesitter(parser, text, lines, rel_path, registry)
+            return self._extract_treesitter(parser, text, lines, rel_path, registry, symbol_table=symbol_table)
         return self._extract_regex_fallback(lines, rel_path, registry)
 
     def _extract_treesitter(
@@ -290,6 +321,7 @@ class TypeScriptCodeExtractor(BaseExtractor):
         lines: list[str],
         rel_path: str,
         registry: ConceptRegistry,
+        symbol_table: Optional[ProjectSymbolTable] = None,
     ) -> list[AtomicInvariant]:
         source_bytes = text.encode("utf-8")
         tree = parser.parse(source_bytes)
@@ -298,8 +330,22 @@ class TypeScriptCodeExtractor(BaseExtractor):
         doc_version: Optional[str] = None
         companion_tax_basis: Optional[str] = None
         const_table: dict[str, bool | float | str] = {}
+        imported_symbols: dict[str, tuple[str, str]] = {}
         invariants: list[AtomicInvariant] = []
         seen: set[tuple[int, str, str]] = set()
+
+        # Collect ES module named imports for cross-file symbol resolution
+        for im in _TS_IMPORT_RE.finditer(text):
+            mod_path = im.group(2)
+            for part in im.group(1).split(","):
+                part = part.strip()
+                if not part:
+                    continue
+                if " as " in part:
+                    orig, local = [x.strip() for x in part.split(" as ", 1)]
+                else:
+                    orig = local = part
+                imported_symbols[local] = (mod_path, orig)
 
         # Pass 1: gather version comments, version constants, tax flags, and scalar const table
         for raw_line in lines:
@@ -356,6 +402,7 @@ class TypeScriptCodeExtractor(BaseExtractor):
             method: str,
             conditions: list[ConditionPredicate],
             confidence: float = 0.96,
+            notes: Optional[str] = None,
         ) -> None:
             cond_key = "|".join(c.display() for c in conditions)
             sig = (lineno, spec.key, cond_key)
@@ -379,11 +426,27 @@ class TypeScriptCodeExtractor(BaseExtractor):
                     ),
                     extraction_method=method,
                     confidence=confidence,
+                    notes=notes,
                 )
             )
 
+        def _resolve_ts_val(node) -> tuple[Optional[bool | float | str], Optional[str]]:
+            lit = _extract_ts_literal(node, source_bytes)
+            if lit is not None:
+                return lit, None
+            ident = _extract_ts_identifier(node, source_bytes)
+            if ident:
+                if ident in const_table:
+                    return const_table[ident], None
+                if symbol_table is not None:
+                    mod_hint, orig_name = imported_symbols.get(ident, (None, ident))
+                    entry = symbol_table.lookup(orig_name, preferred_module=mod_hint, exclude_path=rel_path)
+                    if entry is not None:
+                        return entry.value, f"跨文件符号解析自 {entry.source_path}:{entry.line_start}"
+            return None, None
+
         def _inspect_zod_chain(prop_name: str, expr_node, active_conditions: list[ConditionPredicate]) -> bool:
-            """Extract `.max(N)` / `.min(N)` / `.lte(N)` / `.gte(N)` from Zod call chains."""
+            """Extract `.max(N)` / `.min(N)` / `.lte(N)` / `.gte(N)` from Zod call chains (incl. imported consts)."""
             snake = _camel_to_snake(prop_name)
             spec = registry.match_code_identifier(snake) or registry.match_code_identifier(prop_name)
             if spec is None:
@@ -399,7 +462,7 @@ class TypeScriptCodeExtractor(BaseExtractor):
                         method_node = fn.child_by_field_name("property")
                         method_name = _node_text(method_node, source_bytes).strip().lower() if method_node else ""
                         if method_name in ZOD_BOUND_METHODS and args.named_children:
-                            arg_val = _extract_ts_literal(args.named_children[0], source_bytes)
+                            arg_val, arg_note = _resolve_ts_val(args.named_children[0])
                             if isinstance(arg_val, (int, float)) and not isinstance(arg_val, bool):
                                 op = normalize_operator(method_name, default=spec.default_operator)
                                 if not (arg_val == 0.0 and op in {Operator.GTE, Operator.GT}):
@@ -421,19 +484,11 @@ class TypeScriptCodeExtractor(BaseExtractor):
                                             symbol=f"zod.{prop_name}.{method_name}",
                                             method="ts_zod_schema",
                                             conditions=active_conditions,
+                                            notes=arg_note,
                                         )
                                         found = True
                 stack.extend(cur.children)
             return found
-
-        def _resolve_ts_val(node) -> Optional[bool | float | str]:
-            lit = _extract_ts_literal(node, source_bytes)
-            if lit is not None:
-                return lit
-            ident = _extract_ts_identifier(node, source_bytes)
-            if ident and ident in const_table:
-                return const_table[ident]
-            return None
 
         def _visit(node, active_conditions: list[ConditionPredicate], *, in_rejection_cond: bool = False) -> None:
             ntype = node.type
@@ -462,36 +517,65 @@ class TypeScriptCodeExtractor(BaseExtractor):
                 val_node = node.child_by_field_name("value")
                 ident = _extract_ts_identifier(name_node, source_bytes)
                 if ident and val_node is not None:
-                    lit = _extract_ts_literal(val_node, source_bytes)
-                    if lit is not None:
-                        snake = _camel_to_snake(ident)
-                        spec = registry.match_code_identifier(snake) or registry.match_code_identifier(ident)
-                        if spec is not None:
-                            lineno = node.start_point[0] + 1
-                            inferred_op = spec.default_operator
-                            if snake.startswith("max_") or snake.endswith("_limit"):
-                                inferred_op = Operator.LTE
-                            elif snake.startswith("min_"):
-                                inferred_op = Operator.GTE
-                            qty = _build_quantity(
+                    snake = _camel_to_snake(ident)
+                    spec = registry.match_code_identifier(snake) or registry.match_code_identifier(ident)
+                    env_fb = _extract_ts_env_fallback(val_node, source_bytes)
+                    if spec is not None and env_fb is not None:
+                        env_key, env_default = env_fb
+                        lineno = node.start_point[0] + 1
+                        inferred_op = spec.default_operator
+                        if snake.startswith("max_") or snake.endswith("_limit"):
+                            inferred_op = Operator.LTE
+                        elif snake.startswith("min_"):
+                            inferred_op = Operator.GTE
+                        qty = _build_quantity(
+                            spec,
+                            env_default,
+                            operator=inferred_op,
+                            ident=snake,
+                            comment=_line_excerpt(lineno),
+                            companion_tax_basis=companion_tax_basis,
+                        )
+                        if qty is not None:
+                            _emit(
                                 spec,
-                                lit,
-                                operator=inferred_op,
-                                ident=snake,
-                                comment=_line_excerpt(lineno),
-                                companion_tax_basis=companion_tax_basis,
+                                qty,
+                                lineno=lineno,
+                                end_lineno=node.end_point[0] + 1,
+                                symbol=f"{ident} (env:{env_key})",
+                                method="ts_env_default",
+                                conditions=active_conditions,
+                                notes=f"环境变量 {env_key} 代码默认回退值",
                             )
-                            if qty is not None:
-                                _emit(
-                                    spec,
-                                    qty,
-                                    lineno=lineno,
-                                    end_lineno=node.end_point[0] + 1,
-                                    symbol=ident,
-                                    method="ts_constant",
-                                    conditions=active_conditions,
-                                )
-                                return
+                            return
+
+                    lit = _extract_ts_literal(val_node, source_bytes)
+                    if lit is not None and spec is not None:
+                        lineno = node.start_point[0] + 1
+                        inferred_op = spec.default_operator
+                        if snake.startswith("max_") or snake.endswith("_limit"):
+                            inferred_op = Operator.LTE
+                        elif snake.startswith("min_"):
+                            inferred_op = Operator.GTE
+                        qty = _build_quantity(
+                            spec,
+                            lit,
+                            operator=inferred_op,
+                            ident=snake,
+                            comment=_line_excerpt(lineno),
+                            companion_tax_basis=companion_tax_basis,
+                        )
+                        if qty is not None:
+                            _emit(
+                                spec,
+                                qty,
+                                lineno=lineno,
+                                end_lineno=node.end_point[0] + 1,
+                                symbol=ident,
+                                method="ts_constant",
+                                conditions=active_conditions,
+                            )
+                            return
 
             elif ntype == "pair":
                 key_node = node.child_by_field_name("key")
@@ -536,16 +620,17 @@ class TypeScriptCodeExtractor(BaseExtractor):
                     if op_txt in {"<=", ">=", "<", ">", "==", "===", "!=", "!=="}:
                         l_name = _extract_ts_identifier(left, source_bytes)
                         r_name = _extract_ts_identifier(right, source_bytes)
-                        l_val = _resolve_ts_val(left)
-                        r_val = _resolve_ts_val(right)
+                        l_val, l_note = _resolve_ts_val(left)
+                        r_val, r_note = _resolve_ts_val(right)
                         op_norm_raw = "==" if op_txt == "===" else ("!=" if op_txt == "!==" else op_txt)
                         var_name: Optional[str] = None
                         const_val: Any = None
+                        sym_note: Optional[str] = None
                         eff_op = normalize_operator(op_norm_raw)
                         if l_name and r_val is not None:
-                            var_name, const_val = l_name, r_val
+                            var_name, const_val, sym_note = l_name, r_val, r_note
                         elif r_name and l_val is not None:
-                            var_name, const_val = r_name, l_val
+                            var_name, const_val, sym_note = r_name, l_val, l_note
                             eff_op = FLIPPED_OP_MAP.get(eff_op, eff_op)
                         if var_name and isinstance(const_val, (int, float)) and not isinstance(const_val, bool):
                             snake = _camel_to_snake(var_name)
@@ -579,6 +664,7 @@ class TypeScriptCodeExtractor(BaseExtractor):
                                             method="ts_compare",
                                             conditions=active_conditions,
                                             confidence=0.93,
+                                            notes=sym_note,
                                         )
 
             for child in node.children:

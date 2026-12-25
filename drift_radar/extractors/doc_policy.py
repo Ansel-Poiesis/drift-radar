@@ -168,6 +168,11 @@ class DocPolicyExtractor(BaseExtractor):
                 for spec in candidates:
                     if (spec.key, cond_sig) in seen_keys_on_line:
                         continue
+                    # Skip breach-tier penalty schedules (e.g. "可用性低于 99.0%：赔付 25%") when matching SLA target
+                    if spec.key == "sla.uptime_target" and any(
+                        tok in clause for tok in ("赔付", "抵扣", "代金券", "违约赔", "credit", "compensation")
+                    ):
+                        continue
                     qty = extract_quantity_from_clause(clause, spec.dimension, spec.default_operator)
                     if qty is None:
                         continue

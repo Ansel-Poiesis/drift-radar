@@ -30,6 +30,10 @@ DriftRadar v2.0 将企业跨介质业务规则一致性检验建模为一条**�
 | `drift_radar/smt_solver.py` | Z3 SMT 求解层：多维作用域重叠证明（`check_conditions_overlap`）、异或反例见证合成（`solve_smt_conflict`）、多规则联合 `unsat_core` 死锁证明（`detect_concept_deadlocks`）及无 Z3 时的区间降级求解 |
 | `drift_radar/engine.py` | 跨介质冲突编译器：按 `(file, condition_signature)` 归约代表元、调用 Z3 去重/求证、运行时 `CODE ↔ PROMPT` 补盲与严重度分级 |
 | `drift_radar/open_discovery.py` | 零配置离线开放域候选抽取、中英词干 Token 聚类（跨 ≥2 文件抑制噪声）与 `drift-radar init` `.driftradar.yaml` 自动生成 |
+| `drift_radar/symbol_table.py` | 跨文件项目符号表：索引 Python/TS/JS 导出标量常量与 `.env` 键，支撑 `import` 传播与 `os.getenv` / `process.env` 默认回退值解析 |
+| `drift_radar/suppressions.py` | 带到期日的行内注释抑制与 `.driftradar-ignore.yaml` 豁免台账（过期自动失效重告警、原子增删） |
+| `drift_radar/history.py` | WAL 模式 SQLite 漂移快照台账（`.driftradar/history.db`）与跨次扫描新增/已修复/存量差分计算 |
+| `drift_radar/web.py` & `web_ui.py` | 本地 FastAPI 交互式工作台（`drift-radar serve`）：目录扫描、拖拽多文件体检、Z3 反例交互试算沙盒、一键签收豁免、补丁预演与趋势折线 |
 | `drift_radar/patcher.py` | 锚点锁定的单行定向改写、聚合 `git apply` Unified Diff 合成及安全原子落盘 |
 | `drift_radar/sarif.py` & `pr_comment.py` & `reporter.py` | OASIS SARIF 2.1.0、GitHub PR Comment Markdown、Rich 终端、JSON 与单文件离线 HTML 证据报告 |
 | `drift_radar/mcp_server.py` | 零依赖只读 JSON-RPC 2.0 `stdio` MCP Server（5 个紧凑工具） |
