@@ -212,6 +212,11 @@ def _z3_rule_constraint(x_var, qty: NormalizedQuantity):
         return x_var == zval
     if qty.operator == Operator.NEQ:
         return z3.And(x_var >= 0, x_var != zval)
+    if qty.operator == Operator.BETWEEN:
+        hi = qty.comparable_upper if qty.comparable_upper is not None else qty.upper_value
+        if hi is not None:
+            zhi = z3.RealVal(str(float(hi)))
+            return z3.And(x_var >= zval, x_var <= zhi)
     return None
 
 
@@ -398,17 +403,19 @@ def solve_smt_conflict(
     vb = qb.comparable_value if qb.comparable_value is not None else qb.value
     boundary_only = bool(va is not None and vb is not None and math.isclose(va, vb, rel_tol=0.0, abs_tol=1e-9))
 
-    # Prefer clean human-readable candidate points first, proved by Z3
+    # Fast-path candidate synthesis: ask deterministic interval solver for the cleanest separating point first
+    # so Z3 only runs 1 formal verification check instead of looping over multiple heuristic solvers.
     preferred: list[float] = []
+    fast_iv = solve_interval_conflict(qa, qb)
+    if fast_iv is not None and fast_iv.witness_value is not None:
+        preferred.append(fast_iv.witness_value)
     if va is not None and vb is not None:
-        if boundary_only:
+        if boundary_only and va not in preferred:
             preferred.append(va)
-        else:
-            preferred.append(_pick_midpoint(va, vb, qa.dimension))
-            preferred.append(max(va, vb))
-            preferred.append(min(va, vb))
-            step = 1.0 if qa.dimension in {"duration", "currency", "count"} else 0.5
-            preferred.append(min(va, vb) + step)
+        elif not boundary_only:
+            for c in (_pick_midpoint(va, vb, qa.dimension), max(va, vb), min(va, vb)):
+                if c not in preferred:
+                    preferred.append(c)
 
     witness_val: Optional[float] = None
     witness_ctx: dict[str, Any] = dict(overlap_ctx or {})

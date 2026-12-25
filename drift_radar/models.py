@@ -26,6 +26,7 @@ class Operator(str, Enum):
     GT = ">"
     EQ = "=="
     NEQ = "!="
+    BETWEEN = "between"
     ALLOW = "allow"
     FORBID = "forbid"
 
@@ -93,6 +94,10 @@ class ArtifactSource(BaseModel):
     excerpt: str
     doc_version: Optional[str] = None
     effective_date: Optional[str] = None
+    last_author: Optional[str] = None
+    last_commit: Optional[str] = None
+    last_modified_date: Optional[str] = None
+    stale_days: Optional[int] = None
 
     @property
     def location_label(self) -> str:
@@ -106,9 +111,11 @@ class NormalizedQuantity(BaseModel):
 
     raw_value: str
     value: Optional[float] = None
+    upper_value: Optional[float] = None
     canonical_unit: str
     dimension: str
     comparable_value: Optional[float] = None
+    comparable_upper: Optional[float] = None
     basis: Optional[str] = None
     operator: Operator = Operator.EQ
     polarity: Optional[str] = None
@@ -124,35 +131,26 @@ class NormalizedQuantity(BaseModel):
                 return f"v{ver}"
             return self.raw_value
 
-        op = self.operator.value
-        val_str = self.raw_value
-        if self.value is not None:
-            if abs(self.value - round(self.value)) < 1e-9:
-                num_str = f"{int(round(self.value)):,}"
-            else:
-                num_str = f"{self.value:,.2f}".rstrip("0").rstrip(".")
+        def _fmt_num(n: float) -> str:
+            if abs(n - round(n)) < 1e-9:
+                return f"{int(round(n)):,}"
+            return f"{n:,.2f}".rstrip("0").rstrip(".")
 
-            unit_map = {
-                "calendar_day": "自然日",
-                "business_day": "工作日",
-                "minute": "分钟",
-                "second": "秒",
-                "cny": "元 (CNY)",
-                "usd": "USD",
-                "eur": "EUR",
-                "gbp": "GBP",
-                "hkd": "HKD",
-                "jpy": "JPY",
-                "percent": "%",
-                "count": "次",
-            }
-            unit_label = unit_map.get(self.canonical_unit, self.canonical_unit)
-            if unit_label == "%":
-                val_str = f"{num_str}%"
-            elif unit_label:
-                val_str = f"{num_str} {unit_label}"
-            else:
-                val_str = num_str
+        unit_map = {
+            "calendar_day": "自然日",
+            "business_day": "工作日",
+            "minute": "分钟",
+            "second": "秒",
+            "cny": "元 (CNY)",
+            "usd": "USD",
+            "eur": "EUR",
+            "gbp": "GBP",
+            "hkd": "HKD",
+            "jpy": "JPY",
+            "percent": "%",
+            "count": "次",
+        }
+        unit_label = unit_map.get(self.canonical_unit, self.canonical_unit)
 
         tags: list[str] = []
         if self.basis == "tax_inclusive":
@@ -163,8 +161,28 @@ class NormalizedQuantity(BaseModel):
             tags.append("提前")
         elif self.polarity == "after":
             tags.append("延后")
-
         tag_suffix = f" [{', '.join(tags)}]" if tags else ""
+
+        if self.operator == Operator.BETWEEN and self.value is not None and self.upper_value is not None:
+            lo_s = _fmt_num(self.value)
+            hi_s = _fmt_num(self.upper_value)
+            if unit_label == "%":
+                return f"[{lo_s}% ~ {hi_s}%]{tag_suffix}"
+            if unit_label:
+                return f"[{lo_s} ~ {hi_s}] {unit_label}{tag_suffix}"
+            return f"[{lo_s} ~ {hi_s}]{tag_suffix}"
+
+        op = self.operator.value
+        val_str = self.raw_value
+        if self.value is not None:
+            num_str = _fmt_num(self.value)
+            if unit_label == "%":
+                val_str = f"{num_str}%"
+            elif unit_label:
+                val_str = f"{num_str} {unit_label}"
+            else:
+                val_str = num_str
+
         return f"{op} {val_str}{tag_suffix}"
 
 
@@ -238,6 +256,10 @@ class ArtifactSummary(BaseModel):
     invariant_count: int
     doc_version: Optional[str] = None
     effective_date: Optional[str] = None
+    last_author: Optional[str] = None
+    last_commit: Optional[str] = None
+    last_modified_date: Optional[str] = None
+    stale_days: Optional[int] = None
 
 
 class ScanReport(BaseModel):
@@ -245,7 +267,7 @@ class ScanReport(BaseModel):
 
     project_root: str
     generated_at: str
-    engine_version: str = "2.2.0"
+    engine_version: str = "2.3.0"
     artifacts: list[ArtifactSummary] = Field(default_factory=list)
     invariants: list[AtomicInvariant] = Field(default_factory=list)
     findings: list[ContradictionFinding] = Field(default_factory=list)

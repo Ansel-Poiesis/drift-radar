@@ -1,8 +1,8 @@
-# DriftRadar v2.2 系统架构设计
+# DriftRadar v2.3 系统架构设计
 
-## 一、五阶段形式化编译管线
+## 一、六阶段形式化编译管线
 
-DriftRadar v2.2 将企业跨介质业务规则一致性检验建模为一条**确定性、可证明、可自动出补丁的五阶段编译管线**：
+DriftRadar v2.3 将企业跨介质业务规则一致性检验建模为一条**确定性、可增量缓存、可证明、可归因、可自动出补丁的六阶段编译管线**：
 
 ```text
 [13 类异构企业介质]                 [统一中间表示 IR]                   [Z3 SMT 形式化求解]              [可审计可应用交付件]
@@ -37,7 +37,9 @@ DriftRadar v2.2 将企业跨介质业务规则一致性检验建模为一条**�
 | `drift_radar/patcher.py` | 权威策略锁定的单行定向改写（含同文件佐证行与税基伴生开关）、聚合 `git apply` Unified Diff 合成及安全原子落盘 |
 | `drift_radar/sarif.py` & `pr_comment.py` & `reporter.py` | OASIS SARIF 2.1.0（`DRIFT001`–`DRIFT005`）、GitHub PR Comment Markdown、Rich 终端、JSON 与单文件离线 HTML 证据报告 |
 | `drift_radar/mcp_server.py` | 零依赖只读 JSON-RPC 2.0 `stdio` MCP Server（5 个紧凑工具） |
-| `drift_radar/benchmark.py` | 7 场景可复现企业 Benchmark 套件与 Precision/Recall/F1/延迟评测器 |
+| `drift_radar/cache.py` | `.gitignore` 规则解析器与 WAL SQLite 增量文件哈希 IR 缓存（`.driftradar/cache.db`，配置/符号表变动自动失效） |
+| `drift_radar/git_diff.py` | Git 增量 PR 过滤（`--diff`）、暂存区过滤（`--staged`）与行级 Git Blame 漂移归因（`--blame`） |
+| `drift_radar/benchmark.py` | 8 场景可复现企业 Benchmark 套件与 Precision/Recall/F1/延迟评测器 |
 
 ## 三、跨项目互连契约
 

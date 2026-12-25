@@ -516,6 +516,32 @@ def extract_quantity_from_clause(
     cleaned_no_gloss = re.sub(r"[（(]\s*(?:即|约|折合)[^）)]*[）)]", "", cleaned)
 
     if dimension == "duration":
+        # Check closed interval ranges first (e.g. "7~14 个工作日", "between 7 and 30 days", "7-14天")
+        m_rng = re.search(
+            r"(?<!\d[-/])(?<!\d)(?:between\s+)?(?P<lo>\d+(?:\.\d+)?)\s*(?:~|～|[-—–]|至|到|\band\b)\s*"
+            r"(?P<hi>\d+(?:\.\d+)?)\s*(?P<unit>个?工作日|自然日|天|日|周|星期|个?月|小时|分钟|毫秒|秒|年|"
+            r"business[_\s-]*days?\b|working[_\s-]*days?\b|calendar[_\s-]*days?\b|days?\b|"
+            r"weeks?\b|months?\b|years?\b|hours?\b|minutes?\b|mins?\b|milliseconds?\b|ms\b|seconds?\b|secs?\b)",
+            cleaned_no_gloss,
+            re.IGNORECASE,
+        )
+        if m_rng:
+            lo_f = float(m_rng.group("lo"))
+            hi_f = float(m_rng.group("hi"))
+            # Avoid matching calendar dates like 2026-04
+            if not (lo_f >= 1900 and hi_f <= 31) and lo_f < hi_f:
+                op_seg = _local_operator_segment(cleaned_no_gloss, m_rng.start(), m_rng.end())
+                q_lo = normalize_duration(lo_f, m_rng.group("unit"), operator=Operator.BETWEEN, context_text=op_seg)
+                q_hi = normalize_duration(hi_f, m_rng.group("unit"), operator=Operator.BETWEEN, context_text=op_seg)
+                return q_lo.model_copy(
+                    update={
+                        "raw_value": m_rng.group(0).strip(),
+                        "upper_value": q_hi.value,
+                        "comparable_upper": q_hi.comparable_value,
+                        "operator": Operator.BETWEEN,
+                    }
+                )
+
         m = re.search(
             r"(\d+(?:\.\d+)?)\s*(个?工作日|自然日|天|日|周|星期|个?月|小时|分钟|毫秒|秒|年|"
             r"business[_\s-]*days?\b|working[_\s-]*days?\b|calendar[_\s-]*days?\b|days?\b|"
@@ -536,6 +562,38 @@ def extract_quantity_from_clause(
         )
 
     if dimension == "currency":
+        # Check closed currency ranges first (e.g. "1000~5000 元", "$500-$2,000", "between $500 and $2,000")
+        for cr in re.finditer(
+            r"(?<!\d[-/])(?:between\s+)?(?P<p1>US\$|HK\$|CN¥|¥|￥|\$|€|£|RMB\b|CNY\b|USD\b|EUR\b|GBP\b|HKD\b|JPY\b)?\s*"
+            r"(?P<lo>\d+(?:,\d{3})*(?:\.\d+)?)\s*(?P<u1>万元|万|千元|k\b)?\s*(?:~|～|[-—–]|至|到|\band\b)\s*"
+            r"(?P<p2>US\$|HK\$|CN¥|¥|￥|\$|€|£|RMB\b|CNY\b|USD\b|EUR\b|GBP\b|HKD\b|JPY\b)?\s*"
+            r"(?P<hi>\d+(?:,\d{3})*(?:\.\d+)?)\s*"
+            r"(?P<u2>万元|万|千元|元|人民币|美元|美金|欧元|英镑|港币|港元|日元|分|"
+            r"CNY\b|RMB\b|USD\b|EUR\b|GBP\b|HKD\b|JPY\b|k\b)?",
+            cleaned_no_gloss,
+            re.IGNORECASE,
+        ):
+            if not (cr.group("p1") or cr.group("p2") or cr.group("u1") or cr.group("u2")):
+                continue
+            lo_n = parse_number(cr.group("lo"))
+            hi_n = parse_number(cr.group("hi"))
+            if lo_n >= 1900 and hi_n <= 31:
+                continue
+            eff_u2 = (cr.group("u2") or cr.group("p2") or cr.group("p1") or "元").strip()
+            eff_u1 = (cr.group("u1") or eff_u2).strip()
+            ctx_c = f"{cr.group('p1') or ''} {cr.group('p2') or ''} {eff_u2} {cleaned}"
+            q_lo = normalize_currency(lo_n, eff_u1, operator=Operator.BETWEEN, context_text=ctx_c)
+            q_hi = normalize_currency(hi_n, eff_u2, operator=Operator.BETWEEN, context_text=ctx_c)
+            if (q_lo.value or 0.0) < (q_hi.value or 0.0):
+                return q_lo.model_copy(
+                    update={
+                        "raw_value": cr.group(0).strip(),
+                        "upper_value": q_hi.value,
+                        "comparable_upper": q_hi.comparable_value,
+                        "operator": Operator.BETWEEN,
+                    }
+                )
+
         # Match explicit prefix symbol ($500, US$1,000, €200, £150, HK$500, ¥2000) or suffix unit (2000 元, 500 USD)
         matched_curr = None
         for cand in re.finditer(
@@ -565,6 +623,27 @@ def extract_quantity_from_clause(
         )
 
     if dimension == "rate":
+        m_rr = re.search(
+            r"(?:between\s+)?(?P<lo>\d+(?:\.\d+)?)\s*%?\s*(?:~|～|[-—–]|至|到|\band\b)\s*"
+            r"(?P<hi>\d+(?:\.\d+)?)\s*(?P<unit>%|百分比|percent\b|pct\b)",
+            cleaned_no_gloss,
+            re.IGNORECASE,
+        )
+        if m_rr:
+            lo_r = float(m_rr.group("lo"))
+            hi_r = float(m_rr.group("hi"))
+            if lo_r < hi_r:
+                q_lo = normalize_rate(lo_r, m_rr.group("unit"), operator=Operator.BETWEEN, context_text=cleaned)
+                q_hi = normalize_rate(hi_r, m_rr.group("unit"), operator=Operator.BETWEEN, context_text=cleaned)
+                return q_lo.model_copy(
+                    update={
+                        "raw_value": m_rr.group(0).strip(),
+                        "upper_value": q_hi.value,
+                        "comparable_upper": q_hi.comparable_value,
+                        "operator": Operator.BETWEEN,
+                    }
+                )
+
         m = re.search(r"(\d+(?:\.\d+)?)\s*(%|百分比|percent|pct)", cleaned_no_gloss, re.IGNORECASE)
         if m:
             op_seg = _local_operator_segment(cleaned_no_gloss, m.start(), m.end())

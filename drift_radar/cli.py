@@ -1,38 +1,22 @@
-"""Typer CLI entrypoint for DriftRadar v2.0 (`scan`, `init`, `demo`, `benchmark`, `mcp`)."""
+"""Lazy-loading Typer CLI entrypoint for DriftRadar v2.3 (`scan`, `watch`, `init`, `demo`, `doctor`, `benchmark`, `trend`, `suppress`, `serve`, `mcp`).
+
+Heavy compiler, Z3 SMT, parser, and web modules are imported lazily inside each
+subcommand so lightweight commands (`--help`, `doctor`, `suppress`, `trend`) keep
+sub-100ms cold-start latency.
+"""
 
 from __future__ import annotations
 
+import time
 from pathlib import Path
 from typing import Optional
 
 import typer
 from rich.console import Console
 
-from drift_radar.engine import DriftCompiler
-from drift_radar.git_diff import (
-    filter_report_by_changed_files,
-    list_git_changed_files,
-    list_git_staged_files,
-)
-from drift_radar.history import default_history_db, get_drift_trend, record_scan_run
-from drift_radar.interop import write_invariants_manifest
-from drift_radar.llm_discovery import OpenAISemanticDiscoverer
-from drift_radar.mcp_server import serve_stdio
-from drift_radar.models import Severity, SEVERITY_RANK
-from drift_radar.open_discovery import generate_driftradar_config
-from drift_radar.patcher import apply_report_patches, write_patch_file
-from drift_radar.pr_comment import write_pr_comment
-from drift_radar.reporter import render_rich_terminal, write_html_report, write_json_report
-from drift_radar.sarif import write_sarif_report
-from drift_radar.suppressions import (
-    add_ledger_suppression,
-    load_ledger_suppressions,
-    remove_ledger_suppression,
-)
-
 app = typer.Typer(
     name="drift-radar",
-    help="DriftRadar v2.2 — 跨介质企业业务不变量与自相矛盾编译器（Tree-sitter AST + Z3 SMT + 跨概念断言 + Web 工作台）",
+    help="DriftRadar v2.3 — 跨介质企业业务不变量与自相矛盾编译器（AST + Z3 SMT + 表格/区间/跨概念断言 + Web 工作台）",
     no_args_is_help=True,
     add_completion=False,
 )
@@ -86,6 +70,21 @@ def scan_command(
         "--staged",
         help="Git pre-commit 暂存区模式（全仓建图，仅保留触达 `git diff --cached` 暂存文件的冲突）",
     ),
+    blame: bool = typer.Option(
+        False,
+        "--blame",
+        help="启用 Git Blame 漂移归因（自动标出冲突两侧最后修改人、日期与滞后天数）",
+    ),
+    cache: bool = typer.Option(
+        False,
+        "--cache",
+        help="启用 WAL 增量文件哈希缓存（.driftradar/cache.db），大幅加速大仓二次扫描",
+    ),
+    no_gitignore: bool = typer.Option(
+        False,
+        "--no-gitignore",
+        help="忽略目标仓库的 `.gitignore` 规则，强制遍历被忽略目录",
+    ),
     open_discovery: bool = typer.Option(
         False,
         "--open-discovery",
@@ -118,13 +117,32 @@ def scan_command(
     ),
     quiet: bool = typer.Option(False, "--quiet", "-q", help="静默终端输出，仅写出文件或退出码"),
 ) -> None:
-    """扫描目录中的多语种代码、SQL、OpenAPI/.env、制度文档、Prompt 与表格，检出跨介质矛盾。"""
-    discoverer = OpenAISemanticDiscoverer() if discover_llm else None
-    compiler = DriftCompiler(discoverer=discoverer, open_discovery=open_discovery)
+    """扫描目录中的多语种代码、SQL、OpenAPI/.env、TOML/Properties、制度文档、Prompt 与表格，检出跨介质矛盾。"""
+    from drift_radar.engine import DriftCompiler
+    from drift_radar.git_diff import (
+        enrich_report_with_git_blame,
+        filter_report_by_changed_files,
+        list_git_changed_files,
+        list_git_staged_files,
+    )
+    from drift_radar.models import Severity, SEVERITY_RANK
+
+    discoverer = None
+    if discover_llm:
+        from drift_radar.llm_discovery import OpenAISemanticDiscoverer
+
+        discoverer = OpenAISemanticDiscoverer()
+
+    compiler = DriftCompiler(
+        discoverer=discoverer,
+        open_discovery=open_discovery,
+        use_cache=cache,
+        respect_gitignore=not no_gitignore,
+    )
     report = compiler.scan(target)
+    repo_dir = target if target.is_dir() else target.parent
 
     if diff or staged:
-        repo_dir = target if target.is_dir() else target.parent
         changed: set[str] = set()
         try:
             if diff:
@@ -136,48 +154,69 @@ def scan_command(
             raise typer.Exit(code=2) from exc
         report = filter_report_by_changed_files(report, changed)
 
+    if blame and report.findings:
+        enrich_report_with_git_blame(report, repo_root=repo_dir)
+
     console = Console()
 
     if not quiet:
+        from drift_radar.reporter import render_rich_terminal
+
         render_rich_terminal(report, console=console)
 
     if json_out is not None:
+        from drift_radar.reporter import write_json_report
+
         saved = write_json_report(report, json_out)
         if not quiet:
             console.print(f"[dim]JSON 报告已写入: {saved.as_posix()}[/dim]")
 
     if html_out is not None:
+        from drift_radar.reporter import write_html_report
+
         saved = write_html_report(report, html_out)
         if not quiet:
             console.print(f"[dim]HTML 报告已写入: {saved.as_posix()}[/dim]")
 
     if sarif_out is not None:
+        from drift_radar.sarif import write_sarif_report
+
         saved = write_sarif_report(report, sarif_out)
         if not quiet:
             console.print(f"[dim]SARIF 2.1.0 已写入: {saved.as_posix()}[/dim]")
 
     if invariants_out is not None:
+        from drift_radar.interop import write_invariants_manifest
+
         saved = write_invariants_manifest(report, invariants_out)
         if not quiet:
             console.print(f"[dim]invariants.v1 契约已写入: {saved.as_posix()}[/dim]")
 
     if patch_out is not None:
+        from drift_radar.patcher import write_patch_file
+
         saved, diff_txt = write_patch_file(report, patch_out)
         if not quiet:
             note = "（无自动补丁）" if not diff_txt.strip() else ""
             console.print(f"[dim]Unified Diff 补丁已写入: {saved.as_posix()} {note}[/dim]")
 
     if pr_comment_out is not None:
+        from drift_radar.pr_comment import write_pr_comment
+
         saved = write_pr_comment(report, pr_comment_out)
         if not quiet:
             console.print(f"[dim]PR Comment Markdown 已写入: {saved.as_posix()}[/dim]")
 
     if record:
+        from drift_radar.history import record_scan_run
+
         run_id = record_scan_run(report)
         if not quiet:
             console.print(f"[dim]已写入 SQLite 历史快照: Run #{run_id}[/dim]")
 
     if apply_patch:
+        from drift_radar.patcher import apply_report_patches
+
         res = apply_report_patches(report, dry_run=dry_run)
         if not quiet:
             mode = "预演 (dry-run)" if res.dry_run else "原子写回"
@@ -201,6 +240,87 @@ def scan_command(
             raise typer.Exit(code=1)
 
 
+@app.command("watch")
+def watch_command(
+    target: Path = typer.Argument(Path("."), help="待持续监听的项目目录", exists=True),
+    interval: float = typer.Option(1.0, "--interval", help="轮询检查间隔（秒）"),
+    open_discovery: bool = typer.Option(False, "--open-discovery", help="启用零配置开放域聚类"),
+    blame: bool = typer.Option(False, "--blame", help="附带 Git Blame 归因"),
+    cache: bool = typer.Option(True, "--cache/--no-cache", help="启用增量文件缓存（默认开启）"),
+    max_cycles: int = typer.Option(0, "--max-cycles", help="最大监听轮次（0 表示持续运行，>0 用于脚本/测试）"),
+) -> None:
+    """实时监听目录文件改动，保存即刻增量重编译并高亮新增/已修复矛盾（按 Ctrl+C 退出）。"""
+    from drift_radar.engine import DriftCompiler
+    from drift_radar.git_diff import enrich_report_with_git_blame
+
+    target_dir = target.resolve() if target.is_dir() else target.resolve().parent
+    compiler = DriftCompiler(open_discovery=open_discovery, use_cache=cache)
+    console = Console()
+
+    def _snapshot_mtimes() -> dict[str, tuple[int, int]]:
+        snap: dict[str, tuple[int, int]] = {}
+        for fp in compiler.discover_files(target_dir):
+            try:
+                st = fp.stat()
+                snap[fp.as_posix()] = (st.st_mtime_ns, st.st_size)
+            except OSError:
+                continue
+        return snap
+
+    def _finding_sigs(rep) -> dict[str, str]:
+        return {
+            f"{f.concept_key}|{f.conflict_type.value}|{f.left.source.path}|{f.right.source.path}": f.title
+            for f in rep.findings
+        }
+
+    prev_snap: dict[str, tuple[int, int]] = {}
+    prev_sigs: dict[str, str] = {}
+    cycles = 0
+
+    console.print(f"[bold cyan]DriftRadar watch 已启动:[/bold cyan] {target_dir.as_posix()} (每 {interval:g}s 检查改动)")
+    try:
+        while True:
+            cur_snap = _snapshot_mtimes()
+            if cycles == 0 or cur_snap != prev_snap:
+                t0 = time.perf_counter()
+                report = compiler.scan(target_dir)
+                if blame and report.findings:
+                    enrich_report_with_git_blame(report, repo_root=target_dir)
+                elapsed_ms = (time.perf_counter() - t0) * 1000.0
+                cur_sigs = _finding_sigs(report)
+                now_str = time.strftime("%H:%M:%S")
+                cache_note = f" | cache hit {report.stats.get('cache_hits', 0)}" if cache else ""
+
+                if cycles == 0:
+                    console.print(
+                        f"[{now_str}] 初始编译完成（{elapsed_ms:.0f} ms{cache_note}）："
+                        f"扫描 {report.stats.get('artifacts_scanned', 0)} 个文件，"
+                        f"检出 {report.stats.get('findings_total', 0)} 处矛盾"
+                        f"（CRITICAL {report.stats.get('critical', 0)} / HIGH {report.stats.get('high', 0)}）"
+                    )
+                else:
+                    added = [cur_sigs[k] for k in cur_sigs if k not in prev_sigs]
+                    resolved = [prev_sigs[k] for k in prev_sigs if k not in cur_sigs]
+                    console.print(
+                        f"[{now_str}] 检测到改动重编译（{elapsed_ms:.0f} ms{cache_note}）："
+                        f"当前矛盾 {len(cur_sigs)} 处（[red]+{len(added)} 新增[/red] / [green]-{len(resolved)} 已修复[/green]）"
+                    )
+                    for title in added[:5]:
+                        console.print(f"  [red]+ {title}[/red]")
+                    for title in resolved[:5]:
+                        console.print(f"  [green]- {title}[/green]")
+
+                prev_snap = cur_snap
+                prev_sigs = cur_sigs
+
+            cycles += 1
+            if max_cycles > 0 and cycles >= max_cycles:
+                break
+            time.sleep(max(0.1, interval))
+    except KeyboardInterrupt:
+        console.print("\n[dim]已退出 DriftRadar watch。[/dim]")
+
+
 @app.command("init")
 def init_command(
     target: Path = typer.Argument(Path("."), help="待初始化的目标项目目录", exists=True),
@@ -209,6 +329,8 @@ def init_command(
     force: bool = typer.Option(False, "--force", help="若目标配置已存在则允许覆盖"),
 ) -> None:
     """零配置扫描仓库并自动生成可提交入仓的 `.driftradar.yaml` 业务概念映射。"""
+    from drift_radar.open_discovery import generate_driftradar_config
+
     target_dir = target.resolve() if target.is_dir() else target.resolve().parent
     out_path = out or (target_dir / ".driftradar.yaml")
     yaml_text = generate_driftradar_config(target_dir)
@@ -242,6 +364,13 @@ def demo_command(
     no_files: bool = typer.Option(False, "--no-files", help="仅终端打印，不写出 .runtime 报告文件"),
 ) -> None:
     """运行内置 Acme SaaS 多语种多介质样例，输出并排 HTML、JSON、SARIF、补丁与 invariants.v1 契约。"""
+    from drift_radar.engine import DriftCompiler
+    from drift_radar.interop import write_invariants_manifest
+    from drift_radar.patcher import write_patch_file
+    from drift_radar.pr_comment import write_pr_comment
+    from drift_radar.reporter import render_rich_terminal, write_html_report, write_json_report
+    from drift_radar.sarif import write_sarif_report
+
     demo_dir, out_root = resolve_demo_dir()
     if demo_dir is None:
         typer.echo("未找到内置 Acme 样例目录。", err=True)
@@ -290,6 +419,8 @@ def trend_command(
     """查看 `.driftradar/history.db` 中的跨次扫描漂移趋势与新增/已修复明细。"""
     from rich.table import Table
 
+    from drift_radar.history import default_history_db, get_drift_trend
+
     root_dir = target.resolve() if target.is_dir() else target.resolve().parent
     data = get_drift_trend(default_history_db(root_dir), limit=limit)
     console = Console()
@@ -333,6 +464,8 @@ def suppress_list(
     """列出 `.driftradar-ignore.yaml` 中的所有豁免规则与过期状态。"""
     from rich.table import Table
 
+    from drift_radar.suppressions import load_ledger_suppressions
+
     root_dir = target.resolve() if target.is_dir() else target.resolve().parent
     rules = load_ledger_suppressions(root_dir)
     console = Console()
@@ -362,6 +495,8 @@ def suppress_add(
     approved_by: Optional[str] = typer.Option(None, "--approved-by", help="审批人"),
 ) -> None:
     """向 `.driftradar-ignore.yaml` 原子新增一条带到期日的豁免规则。"""
+    from drift_radar.suppressions import add_ledger_suppression
+
     root_dir = target.resolve() if target.is_dir() else target.resolve().parent
     rule = add_ledger_suppression(
         root_dir,
@@ -380,6 +515,8 @@ def suppress_remove(
     target: Path = typer.Option(Path("."), "--target", help="项目根目录", exists=True),
 ) -> None:
     """从 `.driftradar-ignore.yaml` 撤销指定豁免编号。"""
+    from drift_radar.suppressions import remove_ledger_suppression
+
     root_dir = target.resolve() if target.is_dir() else target.resolve().parent
     ok = remove_ledger_suppression(root_dir, sup_id)
     if not ok:
@@ -394,7 +531,7 @@ def serve_command(
     host: str = typer.Option("127.0.0.1", "--host", help="监听地址"),
     port: int = typer.Option(8785, "--port", help="监听端口"),
 ) -> None:
-    """启动本地交互式 Web 工作台（扫仓 / 拖拽体检 / Z3 反例试算沙盒 / 豁免签收 / 漂移趋势）。"""
+    """启动本地交互式 Web 工作台（扫仓 / 拖拽体检 / 冲突拓扑图 / Z3 反例沙盒 / 豁免签收 / 漂移趋势）。"""
     try:
         from drift_radar.web import run_server
     except ImportError as exc:
@@ -425,13 +562,14 @@ def doctor_command(
 
     from drift_radar import __version__
     from drift_radar.concepts import ConceptRegistry
-    from drift_radar.smt_solver import Z3_AVAILABLE
+    from drift_radar.history import default_history_db, get_drift_trend
+    from drift_radar.suppressions import load_ledger_suppressions
 
     root_dir = target.resolve() if target.is_dir() else target.resolve().parent
     caps = {
         "python": f"{_sys.version_info.major}.{_sys.version_info.minor}.{_sys.version_info.micro}",
         "tomllib": True,
-        "z3_smt": Z3_AVAILABLE,
+        "z3_smt": importlib.util.find_spec("z3") is not None,
         "tree_sitter": importlib.util.find_spec("tree_sitter") is not None,
         "sqlglot": importlib.util.find_spec("sqlglot") is not None,
         "excel": importlib.util.find_spec("openpyxl") is not None,
@@ -547,6 +685,8 @@ def doctor_command(
 @app.command("mcp")
 def mcp_command() -> None:
     """启动零依赖只读 JSON-RPC 2.0 stdio MCP Server，供 Claude Code / Cursor / Codex 直接调用。"""
+    from drift_radar.mcp_server import serve_stdio
+
     serve_stdio()
 
 

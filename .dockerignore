@@ -1,0 +1,13 @@
+.git
+.github
+.runtime
+.driftradar
+.references
+.pytest_cache
+__pycache__
+*.pyc
+build
+dist
+*.egg-info
+docs/assets
+tests

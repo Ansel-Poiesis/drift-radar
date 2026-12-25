@@ -6,7 +6,7 @@
 
 *Compile business rules across Code, SQL, OpenAPI, `.env`, TOML, Spring `.properties`, K8s ConfigMaps, Docs (Markdown / PDF / Word), Agent Prompts, and Tables (CSV / Excel) into one formal IR — then prove contradictions, cross-concept assertions, and tier inversions with Z3 SMT counterexample witnesses and emit `git apply`-ready patches.*
 
-[English](README.md) · [简体中文](README.zh-CN.md) · [Architecture](docs/ARCHITECTURE.md) · [Research & Benchmarks](docs/RESEARCH_AND_BENCHMARKS.md)
+[English](README.md) · [简体中文](README.zh-CN.md) · [Architecture](docs/ARCHITECTURE.md) · [Config Guide](docs/CONFIG_AND_RULES_GUIDE.md) · [Workbench Guide](docs/WORKBENCH_USER_GUIDE.md) · [Backend Dev Guide](docs/BACKEND_DEV_GUIDE.md) · [CI/CD Guide](docs/CI_AND_PRECOMMIT_GUIDE.md)
 
 </div>
 
@@ -31,50 +31,43 @@ Unit tests pass. Type checks pass. Linters stay green. **DriftRadar catches all 
 
 ---
 
-## Core Capabilities (v2.2)
+## Core Capabilities (v2.3)
 
-- **13 Heterogeneous Enterprise Media (True AST + Cross-File Symbols + Graceful Fallback)**
+- **13 Heterogeneous Enterprise Media + Markdown/Word Multi-Column Tables**
   - **Code & Contracts**: Python `ast` (incl. `os.getenv` / `os.environ.get` defaults & cross-file `import` propagation), TypeScript/TSX/JavaScript (`tree-sitter` AST + Zod + `process.env` fallbacks + ES imports), Go (`tree-sitter`), Java (`tree-sitter` + `@Max/@DecimalMax`), SQL DDL (`sqlglot` AST + compound `CHECK`), OpenAPI 3.x / Swagger, `.env`, TOML (stdlib `tomllib`), Java Spring `.properties`, and K8s `ConfigMap` / `application.yml` configs (smartly separated from Agent Prompts).
-  - **Docs, Prompts & Tables**: Markdown / Plain Text, PDF (`pymupdf`), Word (`.docx`), Agent YAML/JSON Prompts & Tool Schemas (exact YAML physical line numbers), CSV/TSV & multi-sheet Excel (`.xlsx`).
-- **Deterministic Multi-Currency & Fine-Duration Normalization**
-  - Converts multi-currency amounts (`CNY/元/万元`, `USD/$`, `EUR/€`, `GBP/£`, `HKD/HK$`, `JPY`) and catches cross-currency mismatches (`USD vs CNY` as `CRITICAL` `UNIT_BASIS_CONFLICT`).
-  - Normalizes `years / months / weeks / calendar days / business days / hours / minutes / seconds / ms` (`30 minutes == 1800 seconds` produces zero false positives), `0.05 vs 5%`, `tax_inclusive vs tax_exclusive`, `before vs after`, `ALLOW vs FORBID`, and semver `v2.4 vs v1.8` with **zero LLM arithmetic hallucination**.
+  - **Docs, Multi-Column Tables, Prompts & Spreadsheets**: Markdown / Plain Text, PDF (`pymupdf`), Word (`.docx`) — including **cross-header multi-column matrix & key-value table parsing** (`| Tier | Refund Window | Auto-Approve | Fee |`), Agent YAML/JSON Prompts & Tool Schemas, CSV/TSV & multi-sheet Excel (`.xlsx`).
+- **Deterministic Multi-Currency, Fine-Duration & Closed-Interval (`a~b`) Normalization**
+  - Converts multi-currency amounts (`CNY`, `USD/$`, `EUR/€`, `GBP/£`, `HKD/HK$`, `JPY`) and catches cross-currency mismatches (`USD vs CNY` as `CRITICAL` `UNIT_BASIS_CONFLICT`).
+  - Normalizes `years / months / weeks / calendar days / business days / hours / minutes / seconds / ms` (`30 minutes == 1800 seconds` produces zero false positives) and **closed interval ranges** (`7~14 business days`, `between $500 and $2,000`, `5%~10%`) solved directly in Z3.
 - **Multi-Dimensional Z3 SMT Solver, Cross-Concept Assertions & Tier-Inversion Prover**
-  - Extracts scoping cohort predicates (`customer_tier`, `contract_phase`, `order_type`, `region`, `order_amount`, `credit_score`) from enclosing `if` branches, SQL `CHECK`, prose clauses, TOML/properties prefixes, and table columns.
-  - **Zero false positives on disjoint cohorts**: Z3 proves `customer_tier == vip` vs `customer_tier == standard` is `UNSAT` (disjoint) and suppresses bogus alerts.
-  - **Declarative Cross-Concept Z3 Assertions** (`assertions:` in `.driftradar.yaml`): Prove repo-wide relational formulas such as `refund.auto_approve_limit <= refund.max_single_amount` or `sla.uptime_target >= 99.9` (`DRIFT005`).
-  - **Customer-Tier Monotonicity / Privilege Inversion Detection**: Automatically catches inverted tier policies (e.g., VIP customers receiving strictly worse refund windows or SLA targets than Standard users).
-  - **Declarative SSOT Authority Override** (`authority.paths` & `medium_order` in `.driftradar.yaml`): Designate `openapi.yaml`, `config/policy.toml`, or `contracts/**` as canonical truth for both reporting and `git apply` patch direction.
-  - **Counterexample Witness & UNSAT Deadlock Core**: Synthesizes exact failing inputs and minimal Z3 `unsat_core` proofs when multi-file constraints admit no valid solution.
-- **Zero-Config Open-Domain Discovery, `init` & `doctor`**
-  - `--open-discovery` automatically extracts and clusters unknown domain thresholds across 2+ files with **zero config and zero API cost**.
-  - `drift-radar init .` bootstraps a commit-ready `.driftradar.yaml`; `drift-radar doctor .` validates installed parsers/Z3 capabilities, assertion syntax, suppression expiry health, and history DB integrity.
-- **Actionable `git apply` Alignment Patches & Pre-Commit Hook**
-  - `--patch-out alignment.diff` synthesizes an aggregated, canonical-anchored Unified Diff (`git apply --check` verified); `--apply` writes atomically (`tmp + fsync + os.replace`) with line-drift protection.
-  - `--staged` scans only `git diff --cached` staged changes (shipped with `.pre-commit-hooks.yaml` for instant local pre-commit gating).
-- **Interactive Local Web Workbench & Z3 Counterexample Sandbox (`drift-radar serve`)**
-  - Zero-build FastAPI workbench for scanning local repos or drag-and-drop multi-file checks, testing hypothetical business inputs live against every medium in the **Z3 Counterexample Sandbox**, signing off expiring waivers, previewing/applying unified diffs, and exporting offline HTML / SARIF / JSON reports (`/api/export`).
-- **Expiring Suppressions, SQLite Drift Trends & Agent-Native MCP**
-  - Inline waivers (`# driftradar: ignore <concept> expires=YYYY-MM-DD reason="..."`) and `.driftradar-ignore.yaml` ledger with automatic re-alerting upon expiration.
-  - WAL-backed `.driftradar/history.db` snapshots (`--record`) and `drift-radar trend` delta tracking.
-  - **OASIS SARIF 2.1.0** (`DRIFT001`–`DRIFT005`), PR incremental `--diff`, PR Markdown Comment, and zero-dependency read-only `stdio` MCP Server (`drift-radar mcp`, 5 tools).
+  - Extracts scoping cohort predicates (`customer_tier`, `contract_phase`, `order_type`, `region`, `order_amount`, `credit_score`) from enclosing `if` branches, SQL `CHECK`, prose clauses, table scope columns, and TOML/properties prefixes — **zero false positives on disjoint cohorts**.
+  - **Declarative Cross-Concept Z3 Assertions** (`assertions:` in `.driftradar.yaml`) & **Customer-Tier Monotonicity Detection** (`DRIFT005`).
+  - **Declarative SSOT Authority Override** (`authority.paths` & `medium_order`) driving both conflict anchors and `git apply` patch direction.
+  - **Counterexample Witness & UNSAT Deadlock Core**: Fast-path interval pre-selection + single-shot Z3 verification and minimal `unsat_core` proofs.
+- **Monorepo Scale, Incremental Cache, Git Blame & Watch Mode**
+  - Honors `.gitignore` with in-place directory pruning; optional WAL SQLite **incremental file-hash IR cache** (`--cache`, auto-invalidated on config/symbol changes); PEP 562 lazy CLI startup.
+  - **`--blame`** attaches Git author, commit date, and staleness days to findings across HTML, PR Comment, and Web Workbench; **`drift-radar watch`** continuously re-compiles on save.
+  - **`--staged`** + `.pre-commit-hooks.yaml` for local pre-commit gating; lightweight `[ci]` extra & multi-stage `Dockerfile`.
+- **Interactive Local Web Workbench (`drift-radar serve`)**
+  - Zero-build FastAPI workbench featuring **Findings**, interactive **Cross-Medium Conflict Topology Graph (SVG)**, live **Z3 Counterexample Sandbox**, expiring waiver sign-off, patch dry-run/apply, drift trends, and one-click HTML / SARIF / JSON export (`/api/export`).
 
 ---
 
-## Enterprise Benchmark Results (v2.2)
+## Enterprise Benchmark Results (v2.3)
 
-Reproducible via `python -m drift_radar benchmark` across 7 enterprise scenarios (including hard negatives with unit-converted equivalents and disjoint cohorts):
+Reproducible via `python -m drift_radar benchmark` across 8 enterprise scenarios (including hard negatives with unit-converted equivalents and disjoint cohorts):
 
 | Scenario | Media | Expected | Detected | Precision | Recall | F1 | Z3 Verified | Latency |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `saas_refund_polyglot` | 5 | 13 | 13 | 100.0% | 100.0% | 100.0% | 9 | 142.7 ms |
-| `fintech_lending_smt` | 3 | 3 | 3 | 100.0% | 100.0% | 100.0% | 3 | 84.2 ms |
-| `ecommerce_open_discovery` | 3 | 3 | 3 | 100.0% | 100.0% | 100.0% | 3 | 30.8 ms |
-| `clean_aligned_negative` | 4 | 0 | 0 | 100.0% | 100.0% | 100.0% | 0 | 48.0 ms |
-| `pr_incremental_diff` | 3 | 2 | 2 | 100.0% | 100.0% | 100.0% | 2 | 72.9 ms |
-| `spring_cloud_config_polyglot` | 3 | 2 | 2 | 100.0% | 100.0% | 100.0% | 2 | 19.1 ms |
-| `cross_concept_assertions_tiers` | 2 | 2 | 2 | 100.0% | 100.0% | 100.0% | 2 | 22.2 ms |
-| **Micro Aggregate** | — | **25** | **25** | **100.0%** | **100.0%** | **100.0%** | **21** | **419.8 ms** |
+| `saas_refund_polyglot` | 5 | 13 | 13 | 100.0% | 100.0% | 100.0% | 9 | 65.3 ms |
+| `fintech_lending_smt` | 3 | 3 | 3 | 100.0% | 100.0% | 100.0% | 3 | 60.7 ms |
+| `ecommerce_open_discovery` | 3 | 3 | 3 | 100.0% | 100.0% | 100.0% | 3 | 25.4 ms |
+| `clean_aligned_negative` | 4 | 0 | 0 | 100.0% | 100.0% | 100.0% | 0 | 33.8 ms |
+| `pr_incremental_diff` | 3 | 2 | 2 | 100.0% | 100.0% | 100.0% | 2 | 54.2 ms |
+| `spring_cloud_config_polyglot` | 3 | 2 | 2 | 100.0% | 100.0% | 100.0% | 2 | 17.8 ms |
+| `cross_concept_assertions_tiers` | 2 | 2 | 2 | 100.0% | 100.0% | 100.0% | 2 | 20.7 ms |
+| `markdown_table_and_ranges` | 2 | 2 | 2 | 100.0% | 100.0% | 100.0% | 2 | 75.0 ms |
+| **Micro Aggregate** | — | **27** | **27** | **100.0%** | **100.0%** | **100.0%** | **23** | **352.8 ms** |
 
 ---
 
@@ -171,9 +164,13 @@ Add DriftRadar as a zero-dependency, read-only `stdio` MCP server in Claude Code
 
 ---
 
-## Documentation
+## Documentation & Manuals
 
 - [中文说明 (README.zh-CN.md)](README.zh-CN.md)
+- [Configuration & Rule Governance Guide (`.driftradar.yaml`, Assertions, Tables, Waivers)](docs/CONFIG_AND_RULES_GUIDE.md)
+- [Web Workbench User Guide & REST API Reference](docs/WORKBENCH_USER_GUIDE.md)
+- [Backend Engine & Extension Developer Guide (Custom Extractors, Z3, MCP, `invariants.v1`)](docs/BACKEND_DEV_GUIDE.md)
+- [CI/CD, Pre-commit & Docker Operations Guide](docs/CI_AND_PRECOMMIT_GUIDE.md)
 - [System Architecture & Compiler Pipeline](docs/ARCHITECTURE.md)
 - [Industry Research & Open-Source Benchmarks](docs/RESEARCH_AND_BENCHMARKS.md)
 

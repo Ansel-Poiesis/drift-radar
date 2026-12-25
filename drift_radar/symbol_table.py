@@ -347,3 +347,14 @@ class ProjectSymbolTable:
 
     def lookup_env(self, key: str) -> Optional[SymbolEntry]:
         return self._env_vars.get(key)
+
+    def fingerprint(self) -> str:
+        """Deterministic digest of all indexed cross-file symbols & env vars for cache invalidation."""
+        import hashlib
+
+        h = hashlib.sha256()
+        for (_, name), entry in sorted(self._by_module.items()):
+            h.update(f"{entry.source_path}:{name}={entry.value!r}\n".encode("utf-8"))
+        for key, entry in sorted(self._env_vars.items()):
+            h.update(f"env:{key}={entry.value!r}\n".encode("utf-8"))
+        return h.hexdigest()[:20]

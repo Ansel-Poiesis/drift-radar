@@ -613,6 +613,40 @@ def render_workbench_html(*, default_target: str, capabilities: dict[str, bool])
       gap: 8px;
       margin-top: 16px;
     }}
+    .blame-tag {{
+      font-size: 12px;
+      color: var(--ink-3);
+      margin-top: 6px;
+    }}
+    .graph-legend {{
+      display: flex;
+      flex-wrap: wrap;
+      gap: 14px;
+      align-items: center;
+      font-size: 13px;
+      color: var(--ink-2);
+      margin-bottom: 12px;
+    }}
+    .legend-dot {{
+      display: inline-block;
+      width: 10px;
+      height: 10px;
+      border-radius: 999px;
+      margin-right: 5px;
+      vertical-align: middle;
+    }}
+    .topo-svg-wrap {{
+      width: 100%;
+      overflow-x: auto;
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 12px;
+    }}
+    .topo-node {{ cursor: pointer; }}
+    .topo-node:hover rect {{ stroke: var(--accent); stroke-width: 2; }}
+    .topo-edge {{ cursor: pointer; opacity: 0.85; }}
+    .topo-edge:hover {{ opacity: 1; stroke-width: 3.4; }}
   </style>
 </head>
 <body>
@@ -620,7 +654,7 @@ def render_workbench_html(*, default_target: str, capabilities: dict[str, bool])
     <header class="header">
       <div class="brand">
         <h1>DriftRadar 工作台</h1>
-        <span class="version-tag mono">v2.2.0</span>
+        <span class="version-tag mono">v2.3.0</span>
       </div>
       <div class="cap-row" aria-label="引擎能力探针">
         {cap_pills}
@@ -631,7 +665,11 @@ def render_workbench_html(*, default_target: str, capabilities: dict[str, bool])
       <input type="text" id="target-input" class="target-input mono" value="{target_attr}" placeholder="输入待扫描本地目录路径">
       <label class="toggle-label">
         <input type="checkbox" id="open-discovery-toggle">
-        <span>零配置开放域聚类</span>
+        <span>开放域聚类</span>
+      </label>
+      <label class="toggle-label">
+        <input type="checkbox" id="blame-toggle">
+        <span>Git 归因</span>
       </label>
       <button type="button" class="btn primary" id="scan-btn">立即扫描</button>
     </section>
@@ -657,6 +695,7 @@ def render_workbench_html(*, default_target: str, capabilities: dict[str, bool])
 
     <nav class="nav-tabs" aria-label="工作区切换">
       <button type="button" class="tab-btn active" data-tab="findings">冲突证据台</button>
+      <button type="button" class="tab-btn" data-tab="graph">跨介质冲突拓扑图</button>
       <button type="button" class="tab-btn" data-tab="sandbox">Z3 反例试算沙盒</button>
       <button type="button" class="tab-btn" data-tab="patches">对齐补丁与写回</button>
       <button type="button" class="tab-btn" data-tab="trend">漂移趋势与豁免台账</button>
@@ -677,6 +716,22 @@ def render_workbench_html(*, default_target: str, capabilities: dict[str, bool])
         <input type="search" id="finding-search" class="search-box" placeholder="按概念、文件名或反例筛选">
       </div>
       <div id="findings-container"></div>
+    </section>
+
+    <!-- Tab 1.5: Cross-Medium Topology Graph -->
+    <section class="tab-pane" id="pane-graph">
+      <div class="panel">
+        <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:baseline;gap:12px;margin-bottom:8px;">
+          <h2 style="margin:0;">跨介质依赖与冲突拓扑图</h2>
+          <span style="font-size:13px;color:var(--ink-3);">点击任意文件节点或红色连线可直接跳转筛选该文件冲突</span>
+        </div>
+        <div class="graph-legend">
+          <span><span class="legend-dot" style="background:#dc2626"></span>Critical 严重冲突</span>
+          <span><span class="legend-dot" style="background:#ea580c"></span>High 高危冲突</span>
+          <span><span class="legend-dot" style="background:#ca8a04"></span>Medium / Low 漂移</span>
+        </div>
+        <div class="topo-svg-wrap" id="topo-graph-wrap"></div>
+      </div>
     </section>
 
     <!-- Tab 2: Z3 Counterexample Sandbox -->
@@ -818,14 +873,21 @@ def render_workbench_html(*, default_target: str, capabilities: dict[str, bool])
         count: '次'
       }};
       const u = unitMap[q.canonical_unit] || q.canonical_unit || '';
-      const num = typeof q.value === 'number' ? Number(q.value).toLocaleString('en-US', {{ maximumFractionDigits: 2 }}) : q.raw_value;
-      const body = u === '%' ? (num + '%') : (u ? (num + ' ' + u) : num);
+      const fmtN = (v) => typeof v === 'number' ? Number(v).toLocaleString('en-US', {{ maximumFractionDigits: 2 }}) : String(v ?? '');
       const tags = [];
       if (q.basis === 'tax_inclusive') tags.push('含税');
       else if (q.basis === 'tax_exclusive') tags.push('不含税');
       if (q.polarity === 'before') tags.push('提前');
       else if (q.polarity === 'after') tags.push('延后');
-      return q.operator + ' ' + body + (tags.length ? ' [' + tags.join(', ') + ']' : '');
+      const suf = tags.length ? ' [' + tags.join(', ') + ']' : '';
+      if (q.operator === 'between' && typeof q.value === 'number' && typeof q.upper_value === 'number') {{
+        const lo = fmtN(q.value), hi = fmtN(q.upper_value);
+        if (u === '%') return '[' + lo + '% ~ ' + hi + '%]' + suf;
+        return u ? ('[' + lo + ' ~ ' + hi + '] ' + u + suf) : ('[' + lo + ' ~ ' + hi + ']' + suf);
+      }}
+      const num = typeof q.value === 'number' ? fmtN(q.value) : q.raw_value;
+      const body = u === '%' ? (num + '%') : (u ? (num + ' ' + u) : num);
+      return q.operator + ' ' + body + suf;
     }}
     let currentBundle = null;
     let activeSev = 'all';
@@ -860,6 +922,7 @@ def render_workbench_html(*, default_target: str, capabilities: dict[str, bool])
       const btn = document.getElementById('scan-btn');
       const target = document.getElementById('target-input').value.trim();
       const openDiscovery = document.getElementById('open-discovery-toggle').checked;
+      const includeBlame = document.getElementById('blame-toggle').checked;
       if (!target) return;
       btn.disabled = true;
       btn.textContent = '编译中...';
@@ -868,7 +931,7 @@ def render_workbench_html(*, default_target: str, capabilities: dict[str, bool])
         const resp = await fetch('/api/scan', {{
           method: 'POST',
           headers: {{ 'Content-Type': 'application/json' }},
-          body: JSON.stringify({{ target, open_discovery: openDiscovery, record_history: true }})
+          body: JSON.stringify({{ target, open_discovery: openDiscovery, record_history: true, include_blame: includeBlame }})
         }});
         const data = await resp.json();
         if (!resp.ok) throw new Error(data.detail || '扫描失败');
@@ -912,9 +975,223 @@ def render_workbench_html(*, default_target: str, capabilities: dict[str, bool])
 
       renderDeadlocksAndExpired(report);
       renderFindings(report);
+      renderTopologyGraph(report);
       populateSandboxConcepts(report);
       renderPatches(bundle);
       renderTrendAndLedger(bundle);
+    }}
+
+    function filterByPathAndSwitch(filePath) {{
+      document.getElementById('finding-search').value = filePath;
+      document.querySelectorAll('.tab-btn').forEach(b => b.classList.toggle('active', b.dataset.tab === 'findings'));
+      document.querySelectorAll('.tab-pane').forEach(p => p.classList.toggle('active', p.id === 'pane-findings'));
+      if (currentBundle) renderFindings(currentBundle.report);
+    }}
+
+    function renderTopologyGraph(report) {{
+      const wrap = document.getElementById('topo-graph-wrap');
+      const arts = report.artifacts || [];
+      const findings = report.findings || [];
+      if (!arts.length) {{
+        wrap.innerHTML = '<div class="empty">尚无已扫描介质可绘制拓扑图。</div>';
+        return;
+      }}
+
+      const cols = [
+        {{ key: 'doc', title: '制度文档 Doc', color: '#1d4ed8' }},
+        {{ key: 'table', title: '报价表格 Table', color: '#0f766e' }},
+        {{ key: 'code', title: '代码与配置 Code', color: '#374151' }},
+        {{ key: 'prompt', title: 'Agent 提示词 Prompt', color: '#7c2d12' }}
+      ];
+
+      const byCol = {{ doc: [], table: [], code: [], prompt: [] }};
+      const seenPaths = new Set();
+      arts.forEach(a => {{
+        const k = byCol[a.medium] ? a.medium : 'code';
+        byCol[k].push({{ path: a.path, medium: k, invs: a.invariant_count || 0 }});
+        seenPaths.add(a.path);
+      }});
+      findings.forEach(f => {{
+        [f.left.source, f.right.source].forEach(s => {{
+          if (!seenPaths.has(s.path)) {{
+            const k = byCol[s.medium] ? s.medium : 'doc';
+            byCol[k].push({{ path: s.path, medium: k, invs: 1 }});
+            seenPaths.add(s.path);
+          }}
+        }});
+      }});
+
+      const sevOrder = {{ critical: 4, high: 3, medium: 2, low: 1 }};
+      const edgeMap = new Map();
+      const conflictCountByPath = new Map();
+      findings.forEach(f => {{
+        const a = f.left.source.path, b = f.right.source.path;
+        conflictCountByPath.set(a, (conflictCountByPath.get(a) || 0) + 1);
+        if (a !== b) conflictCountByPath.set(b, (conflictCountByPath.get(b) || 0) + 1);
+        const key = a <= b ? (a + '||' + b) : (b + '||' + a);
+        const cur = edgeMap.get(key) || {{ a: a <= b ? a : b, b: a <= b ? b : a, count: 0, maxSev: 'low', concepts: new Set() }};
+        cur.count += 1;
+        if ((sevOrder[f.severity] || 0) > (sevOrder[cur.maxSev] || 0)) cur.maxSev = f.severity;
+        cur.concepts.add(f.concept_key);
+        edgeMap.set(key, cur);
+      }});
+
+      const activeCols = cols.filter(c => byCol[c.key].length > 0);
+      const gapX = 68;
+      const nodeW = 224;
+      const nodeH = 56;
+      const gapY = 28;
+      const padX = 28;
+      const maxRows = Math.max(1, ...activeCols.map(c => byCol[c.key].length));
+
+      // Separate edges into adjacent-column, same-column, and skip-column (routed via top/bottom bus so they NEVER cross middle nodes!)
+      const allEdges = Array.from(edgeMap.values());
+      const colIndexOfPath = new Map();
+      activeCols.forEach((col, cIdx) => {{
+        byCol[col.key].forEach(item => colIndexOfPath.set(item.path, cIdx));
+      }});
+      const skipTopEdges = [];
+      const skipBottomEdges = [];
+      const adjEdges = [];
+      const sameColEdges = [];
+      allEdges.forEach(e => {{
+        const ca = colIndexOfPath.get(e.a), cb = colIndexOfPath.get(e.b);
+        if (ca == null || cb == null) return;
+        const span = Math.abs(ca - cb);
+        if (span === 0) sameColEdges.push(e);
+        else if (span === 1) adjEdges.push(e);
+        else {{
+          // Split skip edges evenly across top bus and bottom bus for visual balance
+          if (skipTopEdges.length <= skipBottomEdges.length) skipTopEdges.push(e);
+          else skipBottomEdges.push(e);
+        }}
+      }});
+
+      const laneStep = 24;
+      const topBusH = skipTopEdges.length ? (skipTopEdges.length * laneStep + 26) : 0;
+      const bottomBusH = skipBottomEdges.length ? (skipBottomEdges.length * laneStep + 34) : 24;
+      const headerY = 26;
+      const padTop = 52 + topBusH;
+      const contentBottom = padTop + maxRows * nodeH + Math.max(0, maxRows - 1) * gapY;
+      const svgW = Math.max(820, padX * 2 + activeCols.length * nodeW + Math.max(0, activeCols.length - 1) * gapX);
+      const svgH = Math.max(300, contentBottom + bottomBusH + 16);
+
+      const posMap = new Map();
+      let colsSvg = '';
+      let nodesSvg = '';
+
+      activeCols.forEach((col, cIdx) => {{
+        const x = padX + cIdx * (nodeW + gapX);
+        colsSvg += `<text x="${{x + nodeW / 2}}" y="${{headerY}}" text-anchor="middle" font-size="13" font-weight="650" fill="${{col.color}}">${{esc(col.title)}}</text>`;
+        colsSvg += `<line x1="${{x}}" y1="${{headerY + 10}}" x2="${{x + nodeW}}" y2="${{headerY + 10}}" stroke="#dfded5" stroke-width="1"/>`;
+        const list = byCol[col.key];
+        list.forEach((item, rIdx) => {{
+          const y = padTop + rIdx * (nodeH + gapY);
+          const cnt = conflictCountByPath.get(item.path) || 0;
+          posMap.set(item.path, {{ x, y, cx: x + nodeW / 2, cy: y + nodeH / 2, colIdx: cIdx, rowIdx: rIdx }});
+          const shortName = item.path.length > 26 ? ('...' + item.path.slice(-23)) : item.path;
+          const borderCol = cnt > 0 ? '#dc2626' : '#c6c4b8';
+          const bgFill = cnt > 0 ? '#fffaf9' : '#ffffff';
+          nodesSvg += `
+            <g class="topo-node" onclick="filterByPathAndSwitch('${{esc(item.path)}}')">
+              <title>${{esc(item.path)}}（不变量 ${{item.invs}} 条，涉及冲突 ${{cnt}} 处）</title>
+              <rect x="${{x}}" y="${{y}}" width="${{nodeW}}" height="${{nodeH}}" rx="7" fill="${{bgFill}}" stroke="${{borderCol}}" stroke-width="${{cnt > 0 ? 1.6 : 1}}"/>
+              <text x="${{x + 11}}" y="${{y + 23}}" font-size="11.5" font-weight="600" fill="#17171a" class="mono">${{esc(shortName)}}</text>
+              <text x="${{x + 11}}" y="${{y + 42}}" font-size="11.5" fill="#6c6c75">不变量 ${{item.invs}} 条 · 冲突 ${{cnt}} 处</text>
+            </g>`;
+        }});
+      }});
+
+      const sevColor = {{ critical: '#dc2626', high: '#ea580c', medium: '#ca8a04', low: '#64748b' }};
+      let edgesSvg = '';
+      let labelsSvg = '';
+
+      function pushEdge(e, d, lx, ly) {{
+        const col = sevColor[e.maxSev] || '#64748b';
+        const sw = Math.min(3.2, 1.4 + e.count * 0.3);
+        const conceptsTxt = Array.from(e.concepts).join(', ');
+        edgesSvg += `<path class="topo-edge" d="${{d}}" fill="none" stroke="${{col}}" stroke-width="${{sw.toFixed(2)}}" onclick="filterByPathAndSwitch('${{esc(e.b)}}')"><title>${{esc(e.a)}} ↔ ${{esc(e.b)}}：${{e.count}} 处冲突（${{esc(conceptsTxt)}}）</title></path>`;
+        labelsSvg += `<g style="pointer-events:none;"><rect x="${{lx - 14}}" y="${{ly - 9}}" width="28" height="18" rx="9" fill="#ffffff" stroke="${{col}}" stroke-width="1.1"/><text x="${{lx}}" y="${{ly + 4}}" text-anchor="middle" font-size="11" font-weight="650" fill="${{col}}">×${{e.count}}</text></g>`;
+      }}
+
+      // 1. Adjacent-column edges (clean straight/curved bridges strictly inside the inter-column gutter)
+      const gutterIdx = new Map();
+      adjEdges.forEach(e => {{
+        const pa = posMap.get(e.a), pb = posMap.get(e.b);
+        if (!pa || !pb) return;
+        const leftP = pa.colIdx < pb.colIdx ? pa : pb;
+        const rightP = pa.colIdx < pb.colIdx ? pb : pa;
+        const gKey = leftP.colIdx + '->' + rightP.colIdx;
+        const rank = gutterIdx.get(gKey) || 0;
+        gutterIdx.set(gKey, rank + 1);
+        const sx = leftP.x + nodeW, sy = leftP.cy;
+        const tx = rightP.x, ty = rightP.cy;
+        const dx = (tx - sx) * 0.45;
+        const d = `M ${{sx}} ${{sy}} C ${{sx + dx}} ${{sy}}, ${{tx - dx}} ${{ty}}, ${{tx}} ${{ty}}`;
+        // Stagger badge along curve so crossing adjacent edges never overlap badges
+        const t = [0.5, 0.34, 0.66, 0.42, 0.58][rank % 5];
+        const mt = 1 - t;
+        const lx = mt*mt*mt*sx + 3*mt*mt*t*(sx+dx) + 3*mt*t*t*(tx-dx) + t*t*t*tx;
+        const ly = mt*mt*mt*sy + 3*mt*mt*t*sy + 3*mt*t*t*ty + t*t*t*ty;
+        pushEdge(e, d, lx, ly);
+      }});
+
+      // 2. Skip-column top bus (orthogonal rounded bus STRICTLY above all nodes)
+      skipTopEdges.forEach((e, idx) => {{
+        const pa = posMap.get(e.a), pb = posMap.get(e.b);
+        if (!pa || !pb) return;
+        const leftP = pa.colIdx < pb.colIdx ? pa : pb;
+        const rightP = pa.colIdx < pb.colIdx ? pb : pa;
+        const laneY = padTop - 20 - idx * laneStep;
+        const sx = leftP.cx + (idx % 3 - 1) * 18;
+        const tx = rightP.cx + (idx % 3 - 1) * 18;
+        const sy = leftP.y;
+        const ty = rightP.y;
+        const r = 10;
+        const d = `M ${{sx}} ${{sy}} L ${{sx}} ${{laneY + r}} Q ${{sx}} ${{laneY}} ${{sx + r}} ${{laneY}} L ${{tx - r}} ${{laneY}} Q ${{tx}} ${{laneY}} ${{tx}} ${{laneY + r}} L ${{tx}} ${{ty}}`;
+        const lx = (sx + tx) / 2 + (idx % 2 === 0 ? -16 : 16);
+        pushEdge(e, d, lx, laneY);
+      }});
+
+      // 3. Skip-column bottom bus (orthogonal rounded bus STRICTLY below all nodes)
+      skipBottomEdges.forEach((e, idx) => {{
+        const pa = posMap.get(e.a), pb = posMap.get(e.b);
+        if (!pa || !pb) return;
+        const leftP = pa.colIdx < pb.colIdx ? pa : pb;
+        const rightP = pa.colIdx < pb.colIdx ? pb : pa;
+        const laneY = contentBottom + 24 + idx * laneStep;
+        const sx = leftP.cx + (idx % 3 - 1) * 18;
+        const tx = rightP.cx + (idx % 3 - 1) * 18;
+        const sy = leftP.y + nodeH;
+        const ty = rightP.y + nodeH;
+        const r = 10;
+        const d = `M ${{sx}} ${{sy}} L ${{sx}} ${{laneY - r}} Q ${{sx}} ${{laneY}} ${{sx + r}} ${{laneY}} L ${{tx - r}} ${{laneY}} Q ${{tx}} ${{laneY}} ${{tx}} ${{laneY - r}} L ${{tx}} ${{ty}}`;
+        const lx = (sx + tx) / 2 + (idx % 2 === 0 ? -16 : 16);
+        pushEdge(e, d, lx, laneY);
+      }});
+
+      // 4. Same-column edges: short vertical bridge in the row gap when adjacent, else clean outer arc
+      sameColEdges.forEach((e, idx) => {{
+        const pa = posMap.get(e.a), pb = posMap.get(e.b);
+        if (!pa || !pb) return;
+        const topP = pa.rowIdx < pb.rowIdx ? pa : pb;
+        const botP = pa.rowIdx < pb.rowIdx ? pb : pa;
+        if (botP.rowIdx - topP.rowIdx === 1) {{
+          const vx = topP.cx + (idx % 2 === 0 ? -24 : 24);
+          const sy = topP.y + nodeH;
+          const ty = botP.y;
+          const d = `M ${{vx}} ${{sy}} L ${{vx}} ${{ty}}`;
+          pushEdge(e, d, vx, (sy + ty) / 2);
+        }} else {{
+          const sx = topP.x, sy = topP.cy;
+          const tx = botP.x, ty = botP.cy;
+          const bend = 24 + (idx % 3) * 12;
+          const d = `M ${{sx}} ${{sy}} C ${{sx - bend}} ${{sy}}, ${{tx - bend}} ${{ty}}, ${{tx}} ${{ty}}`;
+          pushEdge(e, d, sx - bend * 0.72, (sy + ty) / 2);
+        }}
+      }});
+
+      wrap.innerHTML = `<svg width="100%" viewBox="0 0 ${{svgW}} ${{svgH}}" role="img" aria-label="跨介质冲突拓扑图">${{colsSvg}}${{edgesSvg}}${{nodesSvg}}${{labelsSvg}}</svg>`;
     }}
 
     function renderDeadlocksAndExpired(report) {{
@@ -967,6 +1244,13 @@ def render_workbench_html(*, default_target: str, capabilities: dict[str, bool])
           : '';
         const leftLoc = f.left.source.path + ':' + f.left.source.line_start;
         const rightLoc = f.right.source.path + ':' + f.right.source.line_start;
+        const fmtBlame = (src) => {{
+          if (!src || !src.last_author) return '';
+          const parts = ['@' + src.last_author];
+          if (src.last_modified_date) parts.push(src.last_modified_date);
+          if (typeof src.stale_days === 'number') parts.push('滞后 ' + src.stale_days + ' 天');
+          return '<div class="blame-tag mono">Git 归因: ' + esc(parts.join(' · ')) + '</div>';
+        }};
         return `
           <article class="finding">
             <div class="finding-top">
@@ -988,6 +1272,7 @@ def render_workbench_html(*, default_target: str, capabilities: dict[str, bool])
                 </div>
                 <div class="ev-val">${{esc(fmtQty(f.left.quantity))}}</div>
                 <pre class="ev-code">${{esc(f.left.source.excerpt)}}</pre>
+                ${{fmtBlame(f.left.source)}}
               </div>
               <div class="evidence-col">
                 <div class="ev-head">
@@ -996,6 +1281,7 @@ def render_workbench_html(*, default_target: str, capabilities: dict[str, bool])
                 </div>
                 <div class="ev-val">${{esc(fmtQty(f.right.quantity))}}</div>
                 <pre class="ev-code">${{esc(f.right.source.excerpt)}}</pre>
+                ${{fmtBlame(f.right.source)}}
               </div>
             </div>
             ${{diffHtml}}

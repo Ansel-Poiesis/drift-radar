@@ -76,6 +76,10 @@ def quantity_to_interval(qty: NormalizedQuantity) -> Optional[Interval]:
         return Interval(low=val, low_inclusive=False, high=math.inf, high_inclusive=False)
     if op == Operator.EQ:
         return Interval(low=val, low_inclusive=True, high=val, high_inclusive=True)
+    if op == Operator.BETWEEN:
+        hi = qty.comparable_upper if qty.comparable_upper is not None else qty.upper_value
+        if hi is not None:
+            return Interval(low=min(val, hi), low_inclusive=True, high=max(val, hi), high_inclusive=True)
     return None
 
 
@@ -143,9 +147,33 @@ def solve_interval_conflict(
     if va is None or vb is None:
         return None
 
-    # Generate candidate witness points that separate left and right
+    # Generate candidate witness points that separate left and right (including BETWEEN wings)
     candidates: list[float] = []
-    if math.isclose(va, vb, rel_tol=0.0, abs_tol=1e-9):
+    if left.operator == Operator.BETWEEN or right.operator == Operator.BETWEEN:
+        pts: list[float] = []
+        for iv in (ia, ib):
+            if not math.isinf(iv.low):
+                pts.append(iv.low)
+                if iv.low > 0:
+                    pts.append(_pick_midpoint(0.0, iv.low, left.dimension))
+            if not math.isinf(iv.high):
+                pts.append(iv.high)
+        if not math.isinf(ia.low) and not math.isinf(ia.high):
+            pts.append(_pick_midpoint(ia.low, ia.high, left.dimension))
+        if not math.isinf(ib.low) and not math.isinf(ib.high):
+            pts.append(_pick_midpoint(ib.low, ib.high, left.dimension))
+        if not math.isinf(ia.high) and not math.isinf(ib.high) and not math.isclose(ia.high, ib.high):
+            pts.append(_pick_midpoint(ia.high, ib.high, left.dimension))
+        if not math.isinf(ia.low) and not math.isinf(ib.low) and not math.isclose(ia.low, ib.low):
+            pts.append(_pick_midpoint(ia.low, ib.low, left.dimension))
+        step = 1.0 if left.dimension in {"duration", "currency"} else 0.5
+        for iv in (ia, ib):
+            if not math.isinf(iv.high):
+                pts.append(iv.high + step)
+            if not math.isinf(iv.low) and iv.low >= step:
+                pts.append(iv.low - step)
+        candidates.extend(pts)
+    elif math.isclose(va, vb, rel_tol=0.0, abs_tol=1e-9):
         # Exact boundary witness (e.g., <= 14 vs < 14 -> witness = 14)
         candidates.append(va)
     else:

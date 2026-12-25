@@ -7,6 +7,13 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional
 
+from drift_radar.cache import (
+    EXTRA_IGNORED_DIRS,
+    IncrementalIRCache,
+    compute_context_fingerprint,
+    default_cache_db,
+    load_gitignore_matcher,
+)
 from drift_radar.concepts import AuthorityPolicy, ConceptRegistry, ProjectPolicyConfig
 from drift_radar.extractors.base import ExtractorRegistry
 from drift_radar.llm_discovery import SemanticDiscoverer, materialize_discovered_invariants
@@ -53,7 +60,7 @@ IGNORED_DIRS = {
     "coverage",
     ".mypy_cache",
     "runs",
-}
+} | EXTRA_IGNORED_DIRS
 
 IGNORED_FILES = {
     ".driftradar.yaml",
@@ -99,8 +106,11 @@ METHOD_PRIORITY: dict[str, int] = {
     "openapi_schema": 2,
     "java_annotation": 2,
     "doc_clause_regex": 2,
+    "doc_clause_regex_table": 1,
     "docx_clause": 2,
+    "docx_clause_table": 1,
     "pdf_clause": 2,
+    "pdf_clause_table": 1,
     "yaml_prompt_text": 2,
     "json_prompt_text": 2,
     "ast_pydantic_field": 3,
@@ -160,47 +170,54 @@ class DriftCompiler:
         discoverer: Optional[SemanticDiscoverer] = None,
         open_discovery: bool = False,
         attach_patches: bool = True,
+        use_cache: bool = False,
+        respect_gitignore: bool = True,
     ) -> None:
         self.extractor_registry = extractor_registry or ExtractorRegistry.default()
         self.concept_registry = concept_registry
         self.discoverer = discoverer
         self.open_discovery = open_discovery
         self.attach_patches = attach_patches
+        self.use_cache = use_cache
+        self.respect_gitignore = respect_gitignore
 
     def discover_files(self, target_dir: Path) -> list[Path]:
         if target_dir.is_file():
             return [target_dir]
 
         import fnmatch
-        import yaml as _yaml
+        import os
 
-        exclude_globs: list[str] = []
-        for cfg_name in (".driftradar.yaml", ".driftradar.yml"):
-            cfg_p = target_dir / cfg_name
-            if cfg_p.is_file():
-                try:
-                    data = _yaml.safe_load(cfg_p.read_text(encoding="utf-8-sig")) or {}
-                    raw_ex = data.get("exclude", [])
-                    if isinstance(raw_ex, list):
-                        exclude_globs = [str(g).strip() for g in raw_ex if str(g).strip()]
-                except Exception:
-                    pass
-                break
+        policy_cfg = ConceptRegistry.load_project_policy(target_dir)
+        exclude_globs = list(policy_cfg.exclude)
+        gi_ignored = load_gitignore_matcher(target_dir) if self.respect_gitignore else (lambda _r, _d: False)
 
         files: list[Path] = []
-        for path in sorted(target_dir.rglob("*")):
-            if not path.is_file():
-                continue
-            rel = path.relative_to(target_dir)
-            if any(part in IGNORED_DIRS for part in rel.parts[:-1]):
-                continue
-            if path.name.lower() in IGNORED_FILES:
-                continue
-            rel_posix = rel.as_posix()
-            if exclude_globs and any(fnmatch.fnmatch(rel_posix, g) for g in exclude_globs):
-                continue
-            if self.extractor_registry.find_extractor(path) is not None:
-                files.append(path)
+        for dirpath, dirnames, filenames in os.walk(target_dir):
+            cur_dir = Path(dirpath)
+            rel_dir = cur_dir.relative_to(target_dir)
+            # Prune ignored directories in-place before descending (massive speedup on big repos!)
+            kept_dirs: list[str] = []
+            for d in sorted(dirnames):
+                if d in IGNORED_DIRS:
+                    continue
+                d_rel = (rel_dir / d).as_posix() if str(rel_dir) != "." else d
+                if gi_ignored(d_rel, True):
+                    continue
+                kept_dirs.append(d)
+            dirnames[:] = kept_dirs
+
+            for fname in sorted(filenames):
+                if fname.lower() in IGNORED_FILES:
+                    continue
+                path = cur_dir / fname
+                rel_posix = (rel_dir / fname).as_posix() if str(rel_dir) != "." else fname
+                if gi_ignored(rel_posix, False):
+                    continue
+                if exclude_globs and any(fnmatch.fnmatch(rel_posix, g) for g in exclude_globs):
+                    continue
+                if self.extractor_registry.find_extractor(path) is not None:
+                    files.append(path)
         return files
 
     def scan(self, target: str | Path) -> ScanReport:
@@ -214,57 +231,85 @@ class DriftCompiler:
         all_invariants: list[AtomicInvariant] = []
         artifacts: list[ArtifactSummary] = []
         warnings: list[str] = []
+        cache_hits = 0
+        cache_misses = 0
+
+        ir_cache: Optional[IncrementalIRCache] = None
+        if self.use_cache and self.discoverer is None and target_path.is_dir():
+            ctx_fp = compute_context_fingerprint(root_dir, symbol_table.fingerprint(), "2.3.0")
+            ir_cache = IncrementalIRCache(default_cache_db(root_dir), ctx_fp)
 
         binary_exts = {".pdf", ".docx", ".xlsx", ".xlsm"}
-        for file_path in files:
-            extractor = self.extractor_registry.find_extractor(file_path)
-            if extractor is None:
-                continue
-            try:
-                try:
-                    extracted = extractor.extract(file_path, root_dir, registry, symbol_table=symbol_table)  # type: ignore[call-arg]
-                except TypeError:
-                    extracted = extractor.extract(file_path, root_dir, registry)
-            except Exception as exc:
-                rel_err = file_path.relative_to(root_dir).as_posix() if root_dir in file_path.parents or file_path == root_dir else file_path.name
-                warnings.append(f"跳过异常文件 {rel_err}: {type(exc).__name__}: {exc}")
-                continue
-            if self.discoverer is not None and file_path.suffix.lower() not in binary_exts:
-                raw_text = file_path.read_text(encoding="utf-8-sig", errors="replace")
-                rel_p = file_path.relative_to(root_dir).as_posix()
-                existing_keys = {inv.concept_key for inv in extracted}
-                proposals = self.discoverer.propose_candidates(
-                    rel_path=rel_p,
-                    medium=extractor.medium,
-                    content=raw_text,
-                    existing_concepts=sorted(existing_keys),
+        try:
+            for file_path in files:
+                extractor = self.extractor_registry.find_extractor(file_path)
+                if extractor is None:
+                    continue
+                rel_key = (
+                    file_path.relative_to(root_dir).as_posix()
+                    if root_dir in file_path.parents or file_path == root_dir
+                    else file_path.name
                 )
-                discovered = materialize_discovered_invariants(
-                    proposals,
-                    path=file_path,
-                    root_dir=root_dir,
-                    medium=extractor.medium,
-                    existing_keys_in_file=existing_keys,
-                )
-                extracted.extend(discovered)
-            all_invariants.extend(extracted)
+                extracted: Optional[list[AtomicInvariant]] = None
+                file_meta = None
+                if ir_cache is not None:
+                    extracted, file_meta = ir_cache.get(file_path, rel_key)
+                    if extracted is not None:
+                        cache_hits += 1
 
-            doc_ver = next((inv.source.doc_version for inv in extracted if inv.source.doc_version), None)
-            eff_date = next((inv.source.effective_date for inv in extracted if inv.source.effective_date), None)
-            rel_path = (
-                extracted[0].source.path
-                if extracted
-                else file_path.relative_to(root_dir).as_posix()
-            )
-            artifacts.append(
-                ArtifactSummary(
-                    path=rel_path,
-                    medium=extracted[0].source.medium if extracted else extractor.medium,
-                    invariant_count=len(extracted),
-                    doc_version=doc_ver,
-                    effective_date=eff_date,
+                if extracted is None:
+                    if ir_cache is not None:
+                        cache_misses += 1
+                    try:
+                        try:
+                            extracted = extractor.extract(file_path, root_dir, registry, symbol_table=symbol_table)  # type: ignore[call-arg]
+                        except TypeError:
+                            extracted = extractor.extract(file_path, root_dir, registry)
+                    except Exception as exc:
+                        warnings.append(f"跳过异常文件 {rel_key}: {type(exc).__name__}: {exc}")
+                        continue
+                    if ir_cache is not None:
+                        ir_cache.put(rel_key, file_meta, extracted)
+
+                if self.discoverer is not None and file_path.suffix.lower() not in binary_exts:
+                    raw_text = file_path.read_text(encoding="utf-8-sig", errors="replace")
+                    rel_p = file_path.relative_to(root_dir).as_posix()
+                    existing_keys = {inv.concept_key for inv in extracted}
+                    proposals = self.discoverer.propose_candidates(
+                        rel_path=rel_p,
+                        medium=extractor.medium,
+                        content=raw_text,
+                        existing_concepts=sorted(existing_keys),
+                    )
+                    discovered = materialize_discovered_invariants(
+                        proposals,
+                        path=file_path,
+                        root_dir=root_dir,
+                        medium=extractor.medium,
+                        existing_keys_in_file=existing_keys,
+                    )
+                    extracted.extend(discovered)
+                all_invariants.extend(extracted)
+
+                doc_ver = next((inv.source.doc_version for inv in extracted if inv.source.doc_version), None)
+                eff_date = next((inv.source.effective_date for inv in extracted if inv.source.effective_date), None)
+                rel_path = (
+                    extracted[0].source.path
+                    if extracted
+                    else file_path.relative_to(root_dir).as_posix()
                 )
-            )
+                artifacts.append(
+                    ArtifactSummary(
+                        path=rel_path,
+                        medium=extracted[0].source.medium if extracted else extractor.medium,
+                        invariant_count=len(extracted),
+                        doc_version=doc_ver,
+                        effective_date=eff_date,
+                    )
+                )
+        finally:
+            if ir_cache is not None:
+                ir_cache.close()
 
         # Optional deterministic zero-config open-domain concept clustering across all files
         if self.open_discovery:
@@ -321,12 +366,14 @@ class DriftCompiler:
             "unit_basis_conflict": sum(1 for f in findings if f.conflict_type == ConflictType.UNIT_BASIS_CONFLICT),
             "version_drift": sum(1 for f in findings if f.conflict_type == ConflictType.VERSION_DRIFT),
             "invariant_violation": sum(1 for f in findings if f.conflict_type == ConflictType.INVARIANT_VIOLATION),
+            "cache_hits": cache_hits,
+            "cache_misses": cache_misses,
         }
 
         return ScanReport(
             project_root=root_dir.as_posix(),
             generated_at=datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-            engine_version="2.2.0",
+            engine_version="2.3.0",
             artifacts=artifacts,
             invariants=all_invariants,
             findings=findings,
@@ -625,12 +672,33 @@ class DriftCompiler:
                     f"工作日与自然日混用导致实际执行窗口漂移。"
                 )
 
-        # 4. Relational bound polarity / numeric value conflict
+        # 4. Relational bound polarity / closed interval range / numeric value conflict
         else:
             va = qa.comparable_value if qa.comparable_value is not None else qa.value
             vb = qb.comparable_value if qb.comparable_value is not None else qb.value
 
-            if (_is_upper_bound(qa.operator) and _is_lower_bound(qb.operator)) or (
+            if qa.operator == Operator.BETWEEN or qb.operator == Operator.BETWEEN:
+                va_hi = qa.comparable_upper if qa.comparable_upper is not None else qa.upper_value
+                vb_hi = qb.comparable_upper if qb.comparable_upper is not None else qb.upper_value
+                same_range = (
+                    qa.operator == Operator.BETWEEN
+                    and qb.operator == Operator.BETWEEN
+                    and va is not None
+                    and vb is not None
+                    and va_hi is not None
+                    and vb_hi is not None
+                    and abs(va - vb) <= 1e-6
+                    and abs(va_hi - vb_hi) <= 1e-6
+                )
+                if not same_range:
+                    conflict_type = ConflictType.VALUE_CONFLICT
+                    severity = Severity.HIGH
+                    title = f"{left.concept_label}区间范围冲突（{qa.display_compact()} vs {qb.display_compact()}）"
+                    summary = (
+                        f"{left.source.path} 允许范围为「{qa.display_compact()}」，"
+                        f"而 {right.source.path} 约束为「{qb.display_compact()}」，区间边界存在实质分歧。"
+                    )
+            elif (_is_upper_bound(qa.operator) and _is_lower_bound(qb.operator)) or (
                 _is_lower_bound(qa.operator) and _is_upper_bound(qb.operator)
             ):
                 conflict_type = ConflictType.POLARITY_CONFLICT

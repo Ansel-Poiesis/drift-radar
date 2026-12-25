@@ -20,6 +20,7 @@ from fastapi.responses import HTMLResponse, Response
 from pydantic import BaseModel, Field
 
 from drift_radar.engine import DriftCompiler
+from drift_radar.git_diff import enrich_report_with_git_blame
 from drift_radar.history import default_history_db, get_drift_trend, record_scan_run
 from drift_radar.models import AtomicInvariant, ConditionPredicate, Operator, ScanReport
 from drift_radar.patcher import apply_report_patches, build_combined_unified_diff
@@ -39,6 +40,8 @@ class ScanRequest(BaseModel):
     target: str
     open_discovery: bool = False
     record_history: bool = True
+    include_blame: bool = False
+    use_cache: bool = False
 
 
 class SandboxEvaluateRequest(BaseModel):
@@ -203,7 +206,7 @@ def _capabilities() -> dict[str, bool]:
 
 def create_app(default_target: Optional[Path] = None) -> FastAPI:
     """Create the FastAPI interactive DriftRadar workbench application."""
-    app = FastAPI(title="DriftRadar Workbench", version="2.2.0")
+    app = FastAPI(title="DriftRadar Workbench", version="2.3.0")
     repo_demo = Path(__file__).resolve().parent.parent / "examples" / "acme_refund_case"
     pkg_demo = Path(__file__).resolve().parent / "demo_data" / "acme_refund_case"
     demo_fallback = repo_demo if repo_demo.is_dir() else pkg_demo
@@ -244,7 +247,7 @@ def create_app(default_target: Optional[Path] = None) -> FastAPI:
     def health() -> dict[str, Any]:
         return {
             "status": "ok",
-            "version": "2.2.0",
+            "version": "2.3.0",
             "default_target": str(initial_target),
             "capabilities": _capabilities(),
         }
@@ -255,8 +258,13 @@ def create_app(default_target: Optional[Path] = None) -> FastAPI:
         if not target_path.exists():
             raise HTTPException(status_code=404, detail=f"目录或文件不存在: {req.target}")
         root_dir = target_path if target_path.is_dir() else target_path.parent
-        compiler = DriftCompiler(open_discovery=req.open_discovery)
+        compiler = DriftCompiler(
+            open_discovery=req.open_discovery,
+            use_cache=req.use_cache,
+        )
         report = compiler.scan(target_path)
+        if req.include_blame and report.findings:
+            enrich_report_with_git_blame(report, repo_root=root_dir)
         if req.record_history:
             record_scan_run(report)
         state["last_report"] = report

@@ -56,8 +56,18 @@ def build_pr_comment_markdown(
     )
 
     for f in report.findings[:max_rows]:
-        left_cell = f"`{f.left.source.location_label}` ({f.left.quantity.display_compact()})"
-        right_cell = f"`{f.right.source.location_label}` ({f.right.quantity.display_compact()})"
+        l_blame = (
+            f" · `@{f.left.source.last_author} {f.left.source.last_modified_date}`"
+            if f.left.source.last_author and f.left.source.last_modified_date
+            else ""
+        )
+        r_blame = (
+            f" · `@{f.right.source.last_author} {f.right.source.last_modified_date}`"
+            if f.right.source.last_author and f.right.source.last_modified_date
+            else ""
+        )
+        left_cell = f"`{f.left.source.location_label}` ({f.left.quantity.display_compact()}){l_blame}"
+        right_cell = f"`{f.right.source.location_label}` ({f.right.quantity.display_compact()}){r_blame}"
         witness_cell = (f.witness_summary or "—").replace("|", "\\|")
         lines.append(
             f"| `{f.id}` | **{f.severity.value.upper()}** | `{f.concept_key}` | "

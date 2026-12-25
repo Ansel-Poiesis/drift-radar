@@ -15,7 +15,7 @@ from drift_radar.models import Severity, SEVERITY_RANK
 from drift_radar.patcher import build_combined_unified_diff
 
 SERVER_NAME = "drift-radar"
-SERVER_VERSION = "2.2.0"
+SERVER_VERSION = "2.3.0"
 PROTOCOL_VERSION = "2024-11-05"
 
 TOOLS: list[dict[str, Any]] = [

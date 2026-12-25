@@ -96,13 +96,20 @@ def render_rich_terminal(report: ScanReport, console: Console | None = None) -> 
         concept_cell = f"{f.concept_label}\n[dim]{f.concept_key}[/dim]"
         if f.witness_summary:
             concept_cell += f"\n[yellow]{f.witness_summary}[/yellow]"
+        def _blame_suffix(src) -> str:
+            if not src.last_author:
+                return ""
+            date_part = f" {src.last_modified_date}" if src.last_modified_date else ""
+            stale_part = f" (滞后 {src.stale_days} 天)" if src.stale_days is not None else ""
+            return f"\n[dim]@{src.last_author}{date_part}{stale_part}[/dim]"
+
         find_table.add_row(
             f.id,
             Text(SEVERITY_LABELS[f.severity], style=SEVERITY_COLORS[f.severity]),
             CONFLICT_LABELS[f.conflict_type],
             concept_cell,
-            f"{f.left.source.location_label}\n[bold]{f.left.quantity.display_compact()}[/bold]",
-            f"{f.right.source.location_label}\n[bold]{f.right.quantity.display_compact()}[/bold]",
+            f"{f.left.source.location_label}\n[bold]{f.left.quantity.display_compact()}[/bold]{_blame_suffix(f.left.source)}",
+            f"{f.right.source.location_label}\n[bold]{f.right.quantity.display_compact()}[/bold]{_blame_suffix(f.right.source)}",
         )
     con.print(find_table)
 
@@ -188,10 +195,20 @@ def render_html_report(report: ScanReport) -> str:
             )
             patch_html = f'<div class="patch-box"><div class="section-label">对齐修改建议</div>{patch_items}</div>'
 
+        def _blame_html(src) -> str:
+            if not src.last_author:
+                return ""
+            bits = [f"@{src.last_author}"]
+            if src.last_modified_date:
+                bits.append(src.last_modified_date)
+            if src.stale_days is not None:
+                bits.append(f"滞后 {src.stale_days} 天")
+            return f'<div class="evidence-note mono">Git 归因: {esc(" · ".join(bits))}</div>'
+
         left_cond = f'<div class="cond-line mono">适用条件: {esc(f.left.condition_display())}</div>' if f.left.conditions else ""
         right_cond = f'<div class="cond-line mono">适用条件: {esc(f.right.condition_display())}</div>' if f.right.conditions else ""
-        left_notes = f'<div class="evidence-note">{esc(f.left.notes)}</div>' if f.left.notes else ""
-        right_notes = f'<div class="evidence-note">{esc(f.right.notes)}</div>' if f.right.notes else ""
+        left_notes = (f'<div class="evidence-note">{esc(f.left.notes)}</div>' if f.left.notes else "") + _blame_html(f.left.source)
+        right_notes = (f'<div class="evidence-note">{esc(f.right.notes)}</div>' if f.right.notes else "") + _blame_html(f.right.source)
 
         search_blob = (
             f"{f.id} {f.concept_key} {f.concept_label} {f.title} "

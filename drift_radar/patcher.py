@@ -94,6 +94,10 @@ def synthesize_line_replacement(
     rq = ref_inv.quantity
     tq = target_inv.quantity
 
+    # Do not blindly rewrite closed interval ranges (`between`) with a single scalar
+    if rq.operator == Operator.BETWEEN or tq.operator == Operator.BETWEEN:
+        return None
+
     # 1. Version drift: replace exact old version token with authoritative version
     if conflict_type == ConflictType.VERSION_DRIFT and rq.version_tuple and tq.version_tuple:
         old_ver_digits = r"\.".join(str(p) for p in tq.version_tuple)

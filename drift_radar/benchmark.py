@@ -1,7 +1,7 @@
-"""Reproducible multi-scenario enterprise benchmark suite for DriftRadar v2.2.
+"""Reproducible multi-scenario enterprise benchmark suite for DriftRadar v2.3.
 
 Measures precision, recall, F1, false-positive rate on hard negative suites,
-Z3 SMT proof coverage, and end-to-end latency across 7 realistic enterprise scenarios:
+Z3 SMT proof coverage, and end-to-end latency across 8 realistic enterprise scenarios:
   1. saas_refund_polyglot            — 5 heterogeneous media (MD/Py/OpenAPI/YAML/CSV)
   2. fintech_lending_smt             — Multi-cohort rules (disjoint cohorts + overlapping conflicts + UNSAT deadlock)
   3. ecommerce_open_discovery        — Zero-config unknown business rules across MD/Py/.env
@@ -9,6 +9,7 @@ Z3 SMT proof coverage, and end-to-end latency across 7 realistic enterprise scen
   5. pr_incremental_diff             — Real Git commit history PR diff scoping
   6. spring_cloud_config_polyglot    — TOML + Spring .properties + K8s ConfigMap + USD/CNY + min/sec + custom SSOT authority
   7. cross_concept_assertions_tiers  — Z3 cross-concept relational assertions + customer-tier privilege inversion
+  8. markdown_table_and_ranges       — Markdown multi-column tiered tables + closed interval ranges (`a~b`) Z3 solving
 """
 
 from __future__ import annotations
@@ -579,8 +580,59 @@ def _run_scenario_cross_concept_assertions() -> ScenarioBenchmarkResult:
         )
 
 
+def _run_scenario_markdown_table_and_ranges() -> ScenarioBenchmarkResult:
+    with tempfile.TemporaryDirectory(prefix="dr_bench_tbl_") as tmp:
+        root = Path(tmp)
+        (root / "policy_matrix.md").write_text(
+            "# 分层退款政策矩阵\n\n"
+            "- 制度版本：v5.0\n\n"
+            "| 客户层级 | 退款窗口期 | 自动审批上限 | 违约金费率（含税） |\n"
+            "| --- | --- | --- | --- |\n"
+            "| VIP 客户 | 20~30 天 | 5000 元 | 3% |\n"
+            "| 普通客户 | 7~14 天 | 2000 元 | 5% |\n",
+            encoding="utf-8",
+        )
+        (root / "service.py").write_text(
+            "POLICY_VERSION = 'v5.0'\n"
+            "def check(customer_tier: str, refund_days: int, amount_cny: float) -> bool:\n"
+            "    if customer_tier == 'vip':\n"
+            "        return refund_days <= 10 and amount_cny <= 5000\n"  # VIP window [20~30] vs <= 10 -> UNSAT conflict; amount 5000 == 5000 -> 0 FP!
+            "    if customer_tier == 'standard':\n"
+            "        return refund_days <= 14 and amount_cny <= 2000\n"  # Standard [7~14] vs <= 14 -> partial range conflict; amount 2000 == 2000 -> 0 FP!
+            "    return False\n",
+            encoding="utf-8",
+        )
+
+        expected = [
+            ExpectedFinding("refund.window_days", "value_conflict", "policy_matrix.md", "service.py"),
+            ExpectedFinding("refund.window_days", "value_conflict", "policy_matrix.md", "service.py"),
+        ]
+
+        t0 = time.perf_counter()
+        report = DriftCompiler().scan(root)
+        elapsed = (time.perf_counter() - t0) * 1000.0
+        tp, fp, fn = _score_findings(expected, report.findings)
+        prec, rec, f1 = _metrics(tp, fp, fn)
+        return ScenarioBenchmarkResult(
+            name="markdown_table_and_ranges",
+            description="Markdown 多列表格表头交叉解析 + 闭区间 [a~b] Z3 求解",
+            media_count=len(report.artifacts),
+            expected_count=len(expected),
+            detected_count=len(report.findings),
+            true_positives=tp,
+            false_positives=fp,
+            false_negatives=fn,
+            precision=prec,
+            recall=rec,
+            f1=f1,
+            smt_verified=report.stats.get("smt_verified", 0),
+            deadlocks=len(report.deadlocks),
+            elapsed_ms=round(elapsed, 2),
+        )
+
+
 def run_benchmark_suite() -> dict:
-    """Execute all 7 enterprise benchmark scenarios and return structured aggregate metrics."""
+    """Execute all 8 enterprise benchmark scenarios and return structured aggregate metrics."""
     results = [
         _run_scenario_saas_polyglot(),
         _run_scenario_fintech_smt(),
@@ -589,6 +641,7 @@ def run_benchmark_suite() -> dict:
         _run_scenario_pr_diff(),
         _run_scenario_spring_cloud_config(),
         _run_scenario_cross_concept_assertions(),
+        _run_scenario_markdown_table_and_ranges(),
     ]
     total_tp = sum(r.true_positives for r in results)
     total_fp = sum(r.false_positives for r in results)
@@ -597,7 +650,7 @@ def run_benchmark_suite() -> dict:
     total_ms = round(sum(r.elapsed_ms for r in results), 2)
 
     return {
-        "engine_version": "2.2.0",
+        "engine_version": "2.3.0",
         "scenarios": [asdict(r) for r in results],
         "summary": {
             "scenario_count": len(results),
@@ -618,7 +671,7 @@ def run_benchmark_suite() -> dict:
 
 def render_benchmark_markdown(payload: dict) -> str:
     lines = [
-        "# DriftRadar v2.2 Enterprise Benchmark Report",
+        "# DriftRadar v2.3 Enterprise Benchmark Report",
         "",
         "| Scenario | Media | Expected | Detected | Precision | Recall | F1 | Z3 Verified | Latency (ms) |",
         "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
@@ -646,7 +699,7 @@ def run_benchmark_cli(
 ) -> dict:
     payload = run_benchmark_suite()
     console = Console()
-    table = Table(title="DriftRadar v2.2 Enterprise Benchmark Suite", show_header=True, header_style="bold")
+    table = Table(title="DriftRadar v2.3 Enterprise Benchmark Suite", show_header=True, header_style="bold")
     table.add_column("Scenario", style="cyan")
     table.add_column("Media", justify="right")
     table.add_column("Exp / Det", justify="right")
