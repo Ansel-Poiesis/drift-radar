@@ -1,0 +1,11 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Configuration & Rules Manual
+    url: https://github.com/Ansel-Poiesis/drift-radar/blob/main/docs/CONFIG_AND_RULES_GUIDE.md
+    about: Complete reference for .driftradar.yaml, authority policies, Z3 assertions, and expiring waivers.
+  - name: Web Workbench & REST API Manual
+    url: https://github.com/Ansel-Poiesis/drift-radar/blob/main/docs/WORKBENCH_USER_GUIDE.md
+    about: Guide to drift-radar serve, the SVG topology graph, Z3 sandbox, and HTTP API endpoints.
+  - name: Backend Engine & Extractor Dev Guide
+    url: https://github.com/Ansel-Poiesis/drift-radar/blob/main/docs/BACKEND_DEV_GUIDE.md
+    about: Step-by-step guide for writing new extractors, MCP tools, and invariants.v1 integrations.

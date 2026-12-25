@@ -1,12 +1,21 @@
 <div align="center">
 
-# DriftRadar v2.3
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/hero-dark.svg" />
+  <source media="(prefers-color-scheme: light)" srcset="docs/assets/hero-light.svg" />
+  <img alt="DriftRadar — 跨介质企业业务不变量与自相矛盾编译器" src="docs/assets/hero-light.svg" width="100%" />
+</picture>
 
-**跨介质企业业务不变量与“自相矛盾”编译器**
+<br /><br />
 
-*把企业代码、SQL、OpenAPI、`.env`、TOML、Spring `.properties`、K8s ConfigMap、制度文档（Markdown / PDF / Word 多列表格）、Agent 提示词与报价表格（CSV / Excel）统一编译为形式化中间表示 IR —— 用 Tree-sitter 真 AST 精确提取，用 Z3 SMT 证明多维反例见证、闭区间范围、跨概念断言、层级权益倒挂与逻辑死锁，并输出可直接 `git apply` 的对齐补丁。*
+[![CI](https://github.com/Ansel-Poiesis/drift-radar/actions/workflows/ci.yml/badge.svg)](https://github.com/Ansel-Poiesis/drift-radar/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/Ansel-Poiesis/drift-radar?color=1d4ed8&label=release)](https://github.com/Ansel-Poiesis/drift-radar/releases)
+[![Python](https://img.shields.io/badge/python-3.11%20%7C%203.12-3776ab)](pyproject.toml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-16a34a)](LICENSE)
+[![Benchmark F1](https://img.shields.io/badge/8%E5%9C%BA%E6%99%AF%20F1-100.0%25%20(27%2F27)-15803d)](#企业-8-场景-benchmark-实测)
+[![Offline](https://img.shields.io/badge/100%25%20%E6%9C%AC%E5%9C%B0%E7%A6%BB%E7%BA%BF-Z3%20SMT-0f172a)](#工作原理)
 
-[English](README.md) · [简体中文](README.zh-CN.md) · [配置手册](docs/CONFIG_AND_RULES_GUIDE.md) · [工作台手册](docs/WORKBENCH_USER_GUIDE.md) · [后端开发手册](docs/BACKEND_DEV_GUIDE.md) · [CI/CD 手册](docs/CI_AND_PRECOMMIT_GUIDE.md)
+[**English**](README.md) · [**简体中文**](README.zh-CN.md) · [**配置手册**](docs/CONFIG_AND_RULES_GUIDE.md) · [**工作台与 API 手册**](docs/WORKBENCH_USER_GUIDE.md) · [**后端开发手册**](docs/BACKEND_DEV_GUIDE.md) · [**CI/CD 与 Docker 手册**](docs/CI_AND_PRECOMMIT_GUIDE.md)
 
 </div>
 
@@ -14,40 +23,91 @@
 
 ## 为什么需要 DriftRadar？
 
-企业上线 AI Agent 后，最隐蔽、最致命的生产事故往往不是模型笨，而是**公司内部早已存在三四套互相打架的规矩**：
+企业研发系统与 AI Agent 上线后，最隐蔽也最致命的生产事故往往不是“模型笨”或“代码报错”，而是**公司内部不同部门、不同文件里的业务规矩早已互相打架**：
 
-- **法务制度**（`refund_policy.md` / `.docx` / `.pdf`）写：`7 个工作日`内全额退款、`0.2 万元`自动审批、提前解约收 `5%（含税）` 违约金、私有化定制单**严禁退款**；
-- **后端服务**（Python / Go / Java）写：`14 天`、`5000 元`、`0.05（不含税）`、`ALLOW_CUSTOM = True`；
-- **前端 / API 契约**（TypeScript Zod / OpenAPI）写：`10 天`、`3000 元`；
-- **数据库 DDL**（SQL `CHECK`）写：`30 天`、`DEFAULT TRUE`；
-- **客服 Agent Prompt**（YAML / JSON）对客户承诺：`30 天无理由退款`、`允许定制单退款`；
-- **财务报价表**（CSV / `.xlsx`）写：`8% 含税`违约金。
+| 企业介质 | 文件里静默写着什么 | 线上真实后果 |
+| --- | --- | --- |
+| **法务与产品制度**（`refund_policy.md` / `.docx` / `.pdf`） | `<= 7 个工作日`、`<= 0.2 万元` 自动审批、`5% 含税`、定制单**严禁退款** | 对外合同与合规权威基线 |
+| **后端业务代码**（`billing.py` / `.go` / `.java`） | `<= 14 自然日`、`<= 5000 元`、`0.05 不含税`、定制单 `True` | 系统性税差、越权自动出款与资损 |
+| **前端与 API 契约**（`rules.ts` Zod / `openapi.yaml`） | `<= 10 天`、`<= 3000 元` | 前后端校验割裂，误拦正常用户 |
+| **配置与数据库 DDL**（`policy.toml` / `.properties` / `schema.sql`） | `CHECK (refund_days <= 30)`、`DEFAULT TRUE`、`USD` 与 `CNY` 混用 | 存储与部署层放行非法交易 |
+| **客服 AI Agent Prompt**（`support_agent_prompt.yaml`） | 承诺客户 `30 天全额退款`、允许定制单退款 | AI 满口答应，后端直接拒绝引发客诉 |
+| **财务报价表与分层矩阵**（`.csv` / `.xlsx` / Markdown 表格） | `8% 含税` 违约金，或 VIP 权益反而不如普通客户 | 账单对不上合同、会员层级倒挂 |
 
-单元测试全绿、类型检查全绿、Linter 零告警，但一上线就是资损、客诉和审计雷区。**DriftRadar 在本地毫秒级离线编完所有介质，用形式化证明直接拍出反例与补丁。**
-
-![DriftRadar v2.0 跨介质矛盾证据报告实机渲染](docs/assets/report-preview.png)
-
----
-
-## 核心能力（v2.3）
-
-- **13 类企业异构介质 + Markdown/Word 多列表格表头交叉解析**
-  - **代码与运行配置**：Python `ast`（含 `os.getenv` 默认回退与跨文件 `import` 传播）、TS/JS（`tree-sitter` + Zod + `process.env`）、Go/Java（`tree-sitter`）、SQL DDL（`sqlglot`）、OpenAPI 3.x、`.env`、TOML（`tomllib`）、Java Spring `.properties`、K8s `ConfigMap` / `application.yml` 智能分流。
-  - **制度、多列表格、提示词与电子表格**：Markdown / 纯文本 / PDF / Word（`.docx`）原生支持**多列人群矩阵表**与**两列键值规则表**表头交叉映射；Agent YAML/JSON Prompt & Tool Schema；CSV/TSV 与多 Sheet Excel（`.xlsx`）。
-- **确定性多币种、精细时长与闭区间（`a~b`）归一化**
-  - 支持 `CNY / USD / EUR / GBP / HKD / JPY` 跨币种检测与 `年/月/周/自然日/工作日/小时/分/秒/毫秒` 等价换算；
-  - 支持闭区间范围（`7~14 个工作日`、`between $500 and $2,000`、`5%~10%`），由 Z3 直接执行双边区间交集与反例见证合成。
-- **多维条件 Z3 SMT、跨概念断言、层级倒挂与声明式权威策略**
-  - 互斥人群 `UNSAT` 零误报；`.driftradar.yaml` 支持 `authority.paths` 权威真源覆盖、`assertions:` 跨概念 Z3 关系断言（SARIF `DRIFT005`）与客户层级单调性倒挂检测。
-- **大仓性能、Git Blame 归因、`watch` 监听与轻量容器分发**
-  - 默认尊重 `.gitignore` 并原地剪枝；支持 `--cache` WAL SQLite 增量哈希缓存（改配置或符号表自动失效）与 PEP 562 懒加载 CLI；
-  - 新增 `--blame` 冲突行级作者/日期/滞后天数归因、`drift-radar watch` 热监听、`--staged` + `.pre-commit-hooks.yaml`、轻量 `[ci]` extra 与多阶段 `Dockerfile`。
-- **本地交互式 Web 工作台（`drift-radar serve`）**
-  - 集成**冲突证据台**、**SVG 跨介质冲突拓扑图**、**Z3 反例试算沙盒**、带到期日豁免签收、补丁预演写回、漂移趋势图与 HTML/SARIF/JSON 一键导出（`/api/export`）。
+单元测试全绿、类型检查全绿、Linter 零告警。**DriftRadar 把 13 类异构介质统一编译为形式化中间表示（IR），用 Z3 SMT 毫秒级给出可复现反例见证与可直接 `git apply` 的对齐补丁——100% 本地离线运行，零数据外发。**
 
 ---
 
-## 企业 8 场景 Benchmark 实测（v2.3）
+## 与现有工具的本质差异
+
+| 能力维度 | 传统 Linter / Semgrep | Policy 引擎（OPA / Conftest） | 纯大模型审阅（LLM-as-a-Judge） | **DriftRadar v2.3** |
+| --- | :---: | :---: | :---: | :---: |
+| 跨介质统一检查（代码 + 制度 + 表格 + Prompt + 配置） | 仅代码 | 仅结构化 JSON/YAML | 仅非结构化文本 | **13 类异构介质统一 IR** |
+| 精确数值、多币种（USD/CNY/EUR）与细粒度单位换算 | 无 | 需手写 Rego | 算术与换算易幻觉 | **确定性归一化 + Z3 SMT** |
+| 多维人群条件去误报（VIP vs 普通客户） | 无 | 手工编码 | 误报率高 | **Z3 `UNSAT` 自动零误报** |
+| 跨概念关系断言与层级倒挂检测（`VIP < 普通`） | 无 | 部分支持 | 不可靠 | **Z3 实数求解（`DRIFT005`）** |
+| 权威锚点锁定的一键 `git apply` 补丁 | 仅单文件 | 仅裁决 | 改写脆弱 | **跨文件聚合原子补丁** |
+| 100% 本地离线、零 API 费用与隐私外泄 | 是 | 是 | 否 | **是（核心包仅 189 KB）** |
+
+---
+
+## 工作原理
+
+```mermaid
+flowchart LR
+    A["13 类企业异构介质<br/>Py · TS · Go · Java · SQL<br/>OpenAPI · .env · TOML · .properties<br/>MD/Word 多列表格 · PDF · YAML · Excel"] --> B["AST 与表格提取器<br/>+ 多语种跨文件符号表<br/>+ WAL 增量哈希缓存"]
+    B --> C["确定性归一化层<br/>多币种 · 秒分/工作日<br/>闭区间 [a~b] · 多维人群谓词"]
+    C --> D["Z3 SMT 形式化求解核<br/>互斥人群 UNSAT 去误报<br/>反例合成 · 死锁核 · 跨概念断言"]
+    D --> E["可审计可落地交付件<br/>离线 HTML · SVG 冲突拓扑图<br/>SARIF 2.1.0 · git-apply 补丁<br/>PR 评论 · 只读 stdio MCP"]
+```
+
+---
+
+## 实机视觉展示
+
+### 1. 并排矛盾证据报告（`drift-radar demo` / `serve`）
+
+![DriftRadar 跨介质矛盾证据报告](docs/assets/report-preview.png)
+
+### 2. 交互式跨介质冲突拓扑图（`drift-radar serve`）
+
+点击任意文件节点或红色连线，即可一键跳转筛选该文件的全部矛盾：
+
+![DriftRadar 跨介质冲突拓扑图](docs/assets/workbench-topology.png)
+
+### 3. 实时 Z3 反例试算沙盒（`drift-radar serve`）
+
+实时拖动金额/天数滑块并切换客户层级与合同阶段，当场查看同一业务输入在全仓各介质中如何分裂为 `放行 ALLOW` 与 `拒绝 REJECT`：
+
+![DriftRadar Z3 反例试算沙盒](docs/assets/workbench-sandbox.png)
+
+<details>
+<summary><strong>展开查看 Acme 样例实测 Z3 反例见证与自动生成的 <code>git apply</code> 补丁</strong></summary>
+
+```text
+DRF-001 [CRITICAL] refund.auto_approve_limit — 客服自动退款审批上限数值阈值冲突 (<= 3,000 元 vs <= 5,000 元)
+  Z3 SMT 反例见证：输入 4,000 元 -> frontend_rules.ts 拒绝 / support_agent_prompt.yaml 放行
+  权威基线锚点：refund_policy.md:13 (<= 2,000 元)
+```
+
+```diff
+--- a/billing_service.py
++++ b/billing_service.py
+@@ -11,8 +11,8 @@
+ POLICY_VERSION = "v2.1"
+-AUTO_APPROVE_REFUND_LIMIT_CNY = 5000
++AUTO_APPROVE_REFUND_LIMIT_CNY = 2000
+-CANCELLATION_FEE_TAX_INCLUSIVE = False
++CANCELLATION_FEE_TAX_INCLUSIVE = True
+-ALLOW_CUSTOM_DEPLOYMENT_REFUND = True
++ALLOW_CUSTOM_DEPLOYMENT_REFUND = False
+```
+
+</details>
+
+---
+
+## 企业 8 场景 Benchmark 实测
 
 运行 `python -B -X utf8 -m drift_radar benchmark` 一键复现：
 
@@ -67,62 +127,46 @@
 
 ## 快速开始
 
-```powershell
-# 安装完整 AST / Z3 SMT / Office / PDF 能力栈
-pip install -e ".[ast,smt,office,pdf]"
+```bash
+# 安装轻量 CI 组合（AST + Z3）或全量能力栈（含 Office / PDF / Web 工作台）
+pip install -e ".[ci]"
+# pip install -e ".[all]"
 
-# 1. 运行内置 6 介质样例（导出 HTML / JSON / SARIF / invariants.v1 / alignment.diff / PR Comment）
-python -B -X utf8 -m drift_radar demo
+# 1. 运行内置 6 介质样例（自动产出 HTML / JSON / SARIF / git-apply 补丁 / PR 评论）
+drift-radar demo
 
-# 2. 零配置扫描任意企业仓库并输出补丁与门禁
-python -B -X utf8 -m drift_radar scan ./my-repo `
-  --open-discovery `
-  --html-out .runtime/report.html `
-  --sarif-out .runtime/report.sarif `
-  --patch-out .runtime/alignment.diff `
-  --pr-comment-out .runtime/pr-comment.md `
-  --fail-on high
+# 2. 扫描任意业务仓库（开放域聚类 + Git Blame 归因 + 增量缓存）
+drift-radar scan ./my-repo --open-discovery --blame --cache \
+  --html-out report.html --sarif-out report.sarif --patch-out alignment.diff --fail-on high
 
-# 3. 自动生成可提交入仓的 .driftradar.yaml
-python -B -X utf8 -m drift_radar init ./my-repo
+# 3. 启动本地交互式 Web 工作台（冲突拓扑图 + Z3 反例沙盒 + 拖拽体检 + 豁免签收）
+drift-radar serve ./my-repo --port 8785
 
-# 4. 仅检测本次 PR 改动触达的跨介质冲突
-python -B -X utf8 -m drift_radar scan . --diff HEAD~1..HEAD --fail-on high
+# 4. 自动生成 .driftradar.yaml 并体检环境与断言语法
+drift-radar init ./my-repo
+drift-radar doctor ./my-repo
 
-# 5. 预演或安全应用自动对齐补丁
-python -B -X utf8 -m drift_radar scan ./my-repo --apply --dry-run
-git apply .runtime/alignment.diff
-
-# 6. 启动本地交互式 Web 工作台与 Z3 反例试算沙盒
-python -B -X utf8 -m drift_radar serve examples/acme_refund_case --port 8785
-
-# 7. 记录 SQLite 漂移历史并管理带到期日的豁免台账
-python -B -X utf8 -m drift_radar scan ./my-repo --record
-python -B -X utf8 -m drift_radar trend ./my-repo
-python -B -X utf8 -m drift_radar suppress add refund.window_days --target ./my-repo --expires 2027-03-31 --reason "老客迁移期特批"
-
-# 8. 体检运行环境、断言语法、豁免状态与历史库，及本地 pre-commit 暂存区门禁
-python -B -X utf8 -m drift_radar doctor ./my-repo
-python -B -X utf8 -m drift_radar scan . --staged --fail-on high
-
-# 9. 运行 7 场景企业 Benchmark 与全量自动化单测
-python -B -X utf8 -m drift_radar benchmark
-python -B -X utf8 -m unittest discover -s tests -v
+# 5. 本地 pre-commit 暂存区拦截与开发热监听
+drift-radar scan . --staged --cache --fail-on high
+drift-radar watch ./my-repo --open-discovery --blame
 ```
-
-### Z3 反例交互试算沙盒实机界面
-
-![DriftRadar v2.2 Z3 反例交互试算沙盒](docs/assets/workbench-sandbox.png)
 
 ---
 
-## 文档与全套手册导航
+## 全套前后端文档中心
 
-- 英文主说明：[README.md](README.md)
-- 配置与规则治理手册：[docs/CONFIG_AND_RULES_GUIDE.md](docs/CONFIG_AND_RULES_GUIDE.md)
-- 前端工作台与 REST API 手册：[docs/WORKBENCH_USER_GUIDE.md](docs/WORKBENCH_USER_GUIDE.md)
-- 后端引擎与二次开发手册：[docs/BACKEND_DEV_GUIDE.md](docs/BACKEND_DEV_GUIDE.md)
-- CI/CD、Pre-commit 与 Docker 运维手册：[docs/CI_AND_PRECOMMIT_GUIDE.md](docs/CI_AND_PRECOMMIT_GUIDE.md)
-- 系统架构与编译管线：[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
-- 行业调研与开源仓拆解：[docs/RESEARCH_AND_BENCHMARKS.md](docs/RESEARCH_AND_BENCHMARKS.md)
-- 独立工程开发约定：[AGENTS.md](AGENTS.md)
+| 手册名称 | 适用角色 | 核心内容 |
+| --- | --- | --- |
+| [**配置与规则治理手册**](docs/CONFIG_AND_RULES_GUIDE.md) | 架构师 · 业务负责人 | `.driftradar.yaml` 全字段、`authority.paths`、Z3 断言、多列表格、闭区间与到期豁免 |
+| [**前端工作台与 REST API 手册**](docs/WORKBENCH_USER_GUIDE.md) | 产品 · 法务 · 财务 · 研发 | 5 大视图指南、SVG 拓扑图、Z3 试算沙盒、拖拽体检、完整 `/api/*` 接口参考 |
+| [**后端引擎与二次开发手册**](docs/BACKEND_DEV_GUIDE.md) | 贡献者 · 平台研发 | 6 阶段编译管线、手把手新增 `BaseExtractor`、`invariants.v1` 与 `stdio` MCP |
+| [**CI/CD、Pre-commit 与 Docker 手册**](docs/CI_AND_PRECOMMIT_GUIDE.md) | DevOps · 研发团队 | GitHub Actions + SARIF、GitLab CI、`.pre-commit-hooks.yaml`、Docker 与三周落地法 |
+| [**系统架构设计**](docs/ARCHITECTURE.md) | 架构师 | 形式化 IR、多维 Z3 求解层与跨项目互连契约 |
+| [**行业调研与对标报告**](docs/RESEARCH_AND_BENCHMARKS.md) | 研究者 | 与静态分析、Policy-as-Code、LLM 评测工具的深度对比 |
+
+---
+
+## 社区与协议
+
+- [更新日志 (CHANGELOG)](CHANGELOG.md) · [贡献指南 (CONTRIBUTING)](CONTRIBUTING.md) · [安全与离线隐私声明 (SECURITY)](SECURITY.md)
+- 基于 **MIT License** 开源 — 详见 [LICENSE](LICENSE)。

@@ -1,0 +1,30 @@
+name: Feature / New Extractor Request
+description: Propose a new file format/language extractor, Z3 constraint capability, or workflow integration
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - New Language / Format Extractor (e.g. Rust, C#, Terraform, Protobuf)
+        - Z3 SMT Solver / Assertions / Normalizer
+        - CLI / Pre-commit / CI / Docker
+        - Web Workbench / Visualization
+        - Documentation / Manuals
+    validations:
+      required: true
+  - type: textarea
+    id: usecase
+    attributes:
+      label: Real-World Use Case
+      description: Describe the cross-medium contradiction or workflow problem this would solve.
+    validations:
+      required: true
+  - type: textarea
+    id: sample
+    attributes:
+      label: Example Input & Expected Verdict
+      description: Show sample files and the invariant/conflict DriftRadar should emit.
+      render: markdown

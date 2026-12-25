@@ -1,0 +1,27 @@
+name: Bug Report
+description: Report a false positive, missed contradiction, parser crash, or CLI/Workbench bug
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened?
+      description: Describe the unexpected finding, false positive, missed rule, or error.
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Minimal Reproduction Snippets
+      description: Paste minimal sanitized file snippets (e.g., policy.md + service.py) and `.driftradar.yaml` if used.
+      render: markdown
+    validations:
+      required: true
+  - type: textarea
+    id: doctor
+    attributes:
+      label: Output of `drift-radar doctor . --json`
+      render: json
+    validations:
+      required: false
