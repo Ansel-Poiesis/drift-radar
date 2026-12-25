@@ -2,12 +2,17 @@
 
 from __future__ import annotations
 
+import json
 import shutil
+import socket
 import tempfile
+import threading
+import time
 import unittest
+import urllib.error
+import urllib.request
 from pathlib import Path
 
-from fastapi.testclient import TestClient
 from typer.testing import CliRunner
 
 from drift_radar.cli import app
@@ -174,82 +179,138 @@ class TestV21WorkbenchAndEnterprise(unittest.TestCase):
             self.assertIn("已修复 1 处", res.output)
 
     def test_fastapi_workbench_endpoints_and_z3_sandbox(self) -> None:
+        import uvicorn
+
+        def _free_port() -> int:
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+                s.bind(("127.0.0.1", 0))
+                return int(s.getsockname()[1])
+
+        def _req(url: str, *, method: str = "GET", json_body=None, data: bytes | None = None, headers: dict[str, str] | None = None):
+            hdrs = dict(headers or {})
+            payload = data
+            if json_body is not None:
+                payload = json.dumps(json_body, ensure_ascii=False).encode("utf-8")
+                hdrs["Content-Type"] = "application/json"
+            req = urllib.request.Request(url, data=payload, headers=hdrs, method=method)
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                raw = resp.read().decode("utf-8")
+                return resp.status, raw
+
         with tempfile.TemporaryDirectory() as tmp:
             work = Path(tmp) / "acme"
             demo_src = Path(__file__).resolve().parent.parent / "examples" / "acme_refund_case"
             shutil.copytree(demo_src, work)
 
-            client = TestClient(create_app(default_target=work))
+            port = _free_port()
+            base = f"http://127.0.0.1:{port}"
+            config = uvicorn.Config(create_app(default_target=work), host="127.0.0.1", port=port, log_level="error")
+            server = uvicorn.Server(config)
+            thread = threading.Thread(target=server.run, daemon=True)
+            thread.start()
+            for _ in range(50):
+                if server.started:
+                    break
+                time.sleep(0.1)
 
-            # Health & HTML page
-            h = client.get("/api/health")
-            self.assertEqual(h.status_code, 200)
-            self.assertTrue(h.json()["capabilities"]["z3_smt"])
-            page = client.get("/")
-            self.assertEqual(page.status_code, 200)
-            self.assertIn("DriftRadar 工作台", page.text)
+            try:
+                # Health & HTML page
+                st, raw = _req(f"{base}/api/health")
+                self.assertEqual(st, 200)
+                self.assertTrue(json.loads(raw)["capabilities"]["z3_smt"])
+                st, page_html = _req(f"{base}/")
+                self.assertEqual(st, 200)
+                self.assertIn("DriftRadar 工作台", page_html)
 
-            # Scan directory
-            sc = client.post("/api/scan", json={"target": str(work), "open_discovery": False, "record_history": True})
-            self.assertEqual(sc.status_code, 200)
-            bundle = sc.json()
-            self.assertGreater(bundle["report"]["stats"]["findings_total"], 10)
-            self.assertIn("--- a/", bundle["unified_diff"])
+                # Scan directory
+                st, raw = _req(
+                    f"{base}/api/scan",
+                    method="POST",
+                    json_body={"target": str(work), "open_discovery": False, "record_history": True},
+                )
+                self.assertEqual(st, 200)
+                bundle = json.loads(raw)
+                self.assertGreater(bundle["report"]["stats"]["findings_total"], 10)
+                self.assertIn("--- a/", bundle["unified_diff"])
 
-            # Z3 Counterexample Sandbox: 3500 CNY splits media (policy <=2000 REJECT vs backend <=5000 ALLOW)
-            sb_split = client.post(
-                "/api/sandbox/evaluate",
-                json={"concept_key": "refund.auto_approve_limit", "input_value": 3500, "context": {}},
-            )
-            self.assertEqual(sb_split.status_code, 200)
-            self.assertTrue(sb_split.json()["divergence"])
-            self.assertGreater(sb_split.json()["allow_count"], 0)
-            self.assertGreater(sb_split.json()["reject_count"], 0)
+                # Z3 Counterexample Sandbox: 3500 CNY splits media vs 1500 CNY unanimous
+                st, raw = _req(
+                    f"{base}/api/sandbox/evaluate",
+                    method="POST",
+                    json_body={"concept_key": "refund.auto_approve_limit", "input_value": 3500, "context": {}},
+                )
+                self.assertEqual(st, 200)
+                sb_split = json.loads(raw)
+                self.assertTrue(sb_split["divergence"])
+                self.assertGreater(sb_split["allow_count"], 0)
+                self.assertGreater(sb_split["reject_count"], 0)
 
-            # 1500 CNY should be unanimously allowed
-            sb_ok = client.post(
-                "/api/sandbox/evaluate",
-                json={"concept_key": "refund.auto_approve_limit", "input_value": 1500, "context": {}},
-            )
-            self.assertEqual(sb_ok.status_code, 200)
-            self.assertFalse(sb_ok.json()["divergence"])
-            self.assertEqual(sb_ok.json()["reject_count"], 0)
+                st, raw = _req(
+                    f"{base}/api/sandbox/evaluate",
+                    method="POST",
+                    json_body={"concept_key": "refund.auto_approve_limit", "input_value": 1500, "context": {}},
+                )
+                self.assertEqual(st, 200)
+                sb_ok = json.loads(raw)
+                self.assertFalse(sb_ok["divergence"])
+                self.assertEqual(sb_ok["reject_count"], 0)
 
-            # Drag-and-drop multi-file upload scan
-            up = client.post(
-                "/api/upload-scan",
-                files=[
-                    ("files", ("policy.md", "客户在 7 天内可申请全额退款。".encode("utf-8"), "text/markdown")),
-                    ("files", ("svc.py", "MAX_REFUND_WINDOW_DAYS = 21\n".encode("utf-8"), "text/x-python")),
-                ],
-                data={"open_discovery": "false"},
-            )
-            self.assertEqual(up.status_code, 200)
-            self.assertEqual(up.json()["report"]["stats"]["findings_total"], 1)
+                # Drag-and-drop multi-file upload scan (real multipart/form-data)
+                boundary = "----DriftRadarTestBoundary"
+                body_parts = [
+                    f"--{boundary}\r\nContent-Disposition: form-data; name=\"open_discovery\"\r\n\r\nfalse\r\n",
+                    f"--{boundary}\r\nContent-Disposition: form-data; name=\"files\"; filename=\"policy.md\"\r\nContent-Type: text/markdown\r\n\r\n客户在 7 天内可申请全额退款。\n\r\n",
+                    f"--{boundary}\r\nContent-Disposition: form-data; name=\"files\"; filename=\"svc.py\"\r\nContent-Type: text/x-python\r\n\r\nMAX_REFUND_WINDOW_DAYS = 21\n\r\n",
+                    f"--{boundary}--\r\n",
+                ]
+                mp_bytes = "".join(body_parts).encode("utf-8")
+                st, raw = _req(
+                    f"{base}/api/upload-scan",
+                    method="POST",
+                    data=mp_bytes,
+                    headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
+                )
+                self.assertEqual(st, 200)
+                self.assertEqual(json.loads(raw)["report"]["stats"]["findings_total"], 1)
 
-            # Add & delete ledger suppression via API
-            add_r = client.post(
-                "/api/suppressions/add",
-                json={
-                    "target": str(work),
-                    "concept_key": "policy.version",
-                    "reason": "UI sign-off test",
-                    "expires": "2099-01-01",
-                },
-            )
-            self.assertEqual(add_r.status_code, 200)
-            sup_id = add_r.json()["added_rule"]["id"]
-            self.assertGreater(add_r.json()["report"]["stats"]["suppressed_total"], 0)
+                # Add & delete ledger suppression via API
+                st, raw = _req(
+                    f"{base}/api/suppressions/add",
+                    method="POST",
+                    json_body={
+                        "target": str(work),
+                        "concept_key": "policy.version",
+                        "reason": "UI sign-off test",
+                        "expires": "2099-01-01",
+                    },
+                )
+                self.assertEqual(st, 200)
+                add_data = json.loads(raw)
+                sup_id = add_data["added_rule"]["id"]
+                self.assertGreater(add_data["report"]["stats"]["suppressed_total"], 0)
 
-            del_r = client.delete(f"/api/suppressions/{sup_id}", params={"target": str(work)})
-            self.assertEqual(del_r.status_code, 200)
-            self.assertEqual(del_r.json()["report"]["stats"]["suppressed_total"], 0)
+                from urllib.parse import urlencode
 
-            # Patch dry-run via API
-            dry = client.post("/api/patch/apply", json={"target": str(work), "dry_run": True})
-            self.assertEqual(dry.status_code, 200)
-            self.assertTrue(dry.json()["apply_result"]["dry_run"])
-            self.assertGreater(dry.json()["apply_result"]["edits_applied"], 0)
+                st, raw = _req(
+                    f"{base}/api/suppressions/{sup_id}?{urlencode({'target': str(work)})}",
+                    method="DELETE",
+                )
+                self.assertEqual(st, 200)
+                self.assertEqual(json.loads(raw)["report"]["stats"]["suppressed_total"], 0)
+
+                # Patch dry-run via API
+                st, raw = _req(
+                    f"{base}/api/patch/apply",
+                    method="POST",
+                    json_body={"target": str(work), "dry_run": True},
+                )
+                self.assertEqual(st, 200)
+                dry = json.loads(raw)
+                self.assertTrue(dry["apply_result"]["dry_run"])
+                self.assertGreater(dry["apply_result"]["edits_applied"], 0)
+            finally:
+                server.should_exit = True
+                thread.join(timeout=3)
 
     def test_real_world_sla_tiered_penalties_and_exclude_globs(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
