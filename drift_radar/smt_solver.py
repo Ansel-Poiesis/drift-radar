@@ -445,7 +445,7 @@ def detect_concept_deadlocks(
     concept_label: str,
     invariants: list[AtomicInvariant],
 ) -> list[dict[str, Any]]:
-    """Use Z3 unsat_core to prove joint logical deadlocks across multiple rules for one concept."""
+    """Use Z3 unsat_core to prove joint logical deadlocks across overlapping cohorts for one concept."""
     if not Z3_AVAILABLE or len(invariants) < 2:
         return []
 
@@ -458,54 +458,76 @@ def detect_concept_deadlocks(
     if len(numeric_invs) < 2:
         return []
 
-    # Check if all constraints share at least one overlapping cohort context
-    all_preds: list[ConditionPredicate] = []
+    # Build cohort-compatible clusters so disjoint cohorts (e.g. VIP vs Standard) do not mask
+    # a genuine UNSAT deadlock inside one specific cohort.
+    clusters: list[tuple[list[AtomicInvariant], dict[str, Any]]] = []
+    seen_core_sigs: set[tuple[str, ...]] = set()
+    results: list[dict[str, Any]] = []
+
+    # Seed a compatible group for each distinct condition signature (plus global rules)
+    distinct_sigs: list[list[ConditionPredicate]] = []
+    sig_seen: set[tuple[tuple[str, str, str], ...]] = set()
     for inv in numeric_invs:
-        all_preds.extend(inv.conditions)
+        sig = inv.condition_signature()
+        if sig not in sig_seen:
+            sig_seen.add(sig)
+            distinct_sigs.append(list(inv.conditions))
 
-    cohort_ctx: dict[str, Any] = {}
-    if all_preds:
-        s_ctx = z3.Solver()
-        ev, rv = _encode_conditions_z3(s_ctx, all_preds, all_predicates=all_preds)
-        if s_ctx.check() != z3.sat:
-            return []
-        cohort_ctx = _extract_context_from_model(s_ctx.model(), ev, rv)
+    for seed_conds in distinct_sigs:
+        members: list[AtomicInvariant] = []
+        combined_preds: list[ConditionPredicate] = list(seed_conds)
+        for inv in numeric_invs:
+            ov = check_conditions_overlap(combined_preds, inv.conditions)
+            if ov.overlaps:
+                members.append(inv)
+                combined_preds = combined_preds + list(inv.conditions)
+        if len(members) >= 2:
+            ov_all = check_conditions_overlap(combined_preds, [])
+            if ov_all.overlaps:
+                clusters.append((members, ov_all.witness_context))
 
-    x = z3.Real("x")
-    s = z3.Solver()
-    s.set(unsat_core=True)
-    s.add(x >= 0)
+    for members, cohort_ctx in clusters:
+        x = z3.Real("x")
+        s = z3.Solver()
+        s.set(unsat_core=True)
+        s.add(x >= 0)
 
-    tag_to_inv: dict[str, AtomicInvariant] = {}
-    for idx, inv in enumerate(numeric_invs):
-        constr = _z3_rule_constraint(x, inv.quantity)
-        if constr is None:
+        tag_to_inv: dict[str, AtomicInvariant] = {}
+        for idx, inv in enumerate(members):
+            constr = _z3_rule_constraint(x, inv.quantity)
+            if constr is None:
+                continue
+            tag = f"R{idx}_{inv.source.path}:{inv.source.line_start}"
+            tag_to_inv[tag] = inv
+            s.assert_and_track(constr, tag)
+
+        if len(tag_to_inv) < 2 or s.check() != z3.unsat:
             continue
-        tag = f"R{idx}_{inv.source.path}:{inv.source.line_start}"
-        tag_to_inv[tag] = inv
-        s.assert_and_track(constr, tag)
 
-    if len(tag_to_inv) < 2 or s.check() != z3.unsat:
-        return []
+        core_tags = [str(t) for t in s.unsat_core()]
+        core_invs = [tag_to_inv[t] for t in core_tags if t in tag_to_inv]
+        if len(core_invs) < 2:
+            continue
 
-    core_tags = [str(t) for t in s.unsat_core()]
-    core_invs = [tag_to_inv[t] for t in core_tags if t in tag_to_inv]
-    if len(core_invs) < 2:
-        return []
+        core_sig = tuple(sorted(f"{inv.source.location_label}:{inv.quantity.display_compact()}" for inv in core_invs))
+        if core_sig in seen_core_sigs:
+            continue
+        seen_core_sigs.add(core_sig)
 
-    # Require at least 2 distinct files (or distinct rules) in the minimal core
-    sources = [f"{inv.source.location_label} ({inv.quantity.display_compact()})" for inv in core_invs]
-    ctx_txt = f"在场景 {_format_context(cohort_ctx)} 下，" if cohort_ctx else ""
-    return [
-        {
-            "concept_key": concept_key,
-            "concept_label": concept_label,
-            "cohort_context": cohort_ctx,
-            "unsat_core": sources,
-            "solver": "z3",
-            "summary": (
-                f"Z3 SMT 形式化死锁：{ctx_txt}概念「{concept_label}」的最小冲突核 "
-                f"[{' ∧ '.join(sources)}] 联合约束无任何可行解 (UNSAT)。"
-            ),
-        }
-    ]
+        sources = [f"{inv.source.location_label} ({inv.quantity.display_compact()})" for inv in core_invs]
+        ctx_txt = f"在场景 {_format_context(cohort_ctx)} 下，" if cohort_ctx else ""
+        results.append(
+            {
+                "concept_key": concept_key,
+                "concept_label": concept_label,
+                "cohort_context": cohort_ctx,
+                "unsat_core": sources,
+                "solver": "z3",
+                "summary": (
+                    f"Z3 SMT 形式化死锁：{ctx_txt}概念「{concept_label}」的最小冲突核 "
+                    f"[{' ∧ '.join(sources)}] 联合约束无任何可行解 (UNSAT)。"
+                ),
+            }
+        )
+
+    return results

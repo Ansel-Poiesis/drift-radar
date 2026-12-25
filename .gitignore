@@ -1,4 +1,6 @@
 .references/
+.driftradar/
+.driftradar-demo/
 __pycache__/
 *.py[cod]
 *$py.class

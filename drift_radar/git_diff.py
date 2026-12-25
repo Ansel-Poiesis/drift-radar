@@ -20,7 +20,11 @@ def list_git_changed_files(repo_root: Path, diff_spec: str) -> set[str]:
         check=False,
     )
     if proc.returncode != 0:
-        raise RuntimeError(f"git diff 失败 ({diff_spec}): {proc.stderr.strip() or proc.stdout.strip()}")
+        detail = proc.stderr.strip() or proc.stdout.strip()
+        raise RuntimeError(
+            f"git diff 失败 ({diff_spec}): {detail} "
+            "(若在 GitHub Actions 中遇到浅克隆缺历史提交，请为 actions/checkout 设置 fetch-depth: 0)"
+        )
 
     changed: set[str] = set()
     for line in proc.stdout.splitlines():
@@ -56,6 +60,7 @@ def filter_report_by_changed_files(report: ScanReport, changed_files: set[str]) 
     stats["polarity_conflict"] = sum(1 for f in kept if f.conflict_type == ConflictType.POLARITY_CONFLICT)
     stats["unit_basis_conflict"] = sum(1 for f in kept if f.conflict_type == ConflictType.UNIT_BASIS_CONFLICT)
     stats["version_drift"] = sum(1 for f in kept if f.conflict_type == ConflictType.VERSION_DRIFT)
+    stats["smt_verified"] = sum(1 for f in kept if f.smt_verified)
     stats["diff_filtered_files"] = len(norm_changed)
 
     return report.model_copy(update={"findings": kept, "stats": stats})

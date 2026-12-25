@@ -244,4 +244,5 @@ class ScanReport(BaseModel):
     suppressed_findings: list[dict[str, Any]] = Field(default_factory=list)
     expired_suppressions: list[dict[str, Any]] = Field(default_factory=list)
     deadlocks: list[dict[str, Any]] = Field(default_factory=list)
+    warnings: list[str] = Field(default_factory=list)
     stats: dict[str, int] = Field(default_factory=dict)

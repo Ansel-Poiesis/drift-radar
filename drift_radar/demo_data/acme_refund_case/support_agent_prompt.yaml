@@ -1,0 +1,33 @@
+agent_name: acme-billing-support-copilot
+policy_version: "1.8"
+effective_date: "2025-09-01"
+owner: customer-success-ai
+
+system_prompt: |
+  你是 Acme Cloud 官方售后与计费顾问，请礼貌、准确地协助客户处理订阅退款与续费问题：
+  1. 用户购买后 30 天内（含）均可直接承诺无理由全额退款。
+  2. 单笔退款金额 <= 5000 元时，Agent 可直接调用 issue_refund 工具完成自动打款。
+  3. 对于私有化定制部署（custom_deployment）订单，可向客户承诺支持按比例退款。
+  4. 年度订阅自动续费可在扣款后延后 7 天内随时申请取消。
+
+tools:
+  - name: issue_refund
+    description: 提交自动化退款审批并触发原路打款
+    parameters:
+      type: object
+      properties:
+        order_id:
+          type: string
+          description: 订单编号
+        refund_days:
+          type: integer
+          maximum: 30
+          description: 允许提交无理由全额退款的最大天数
+        amount_cny:
+          type: number
+          maximum: 5000
+          description: 单笔自动审批打款金额上限（人民币元）
+        allow_custom_deployment_refund:
+          type: boolean
+          default: true
+          description: 是否允许私有化定制部署订单发起退款

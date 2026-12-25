@@ -40,6 +40,17 @@ def _project_root() -> Path:
     return Path(__file__).resolve().parent.parent
 
 
+def resolve_demo_dir() -> tuple[Optional[Path], Path]:
+    """Return `(demo_dir, default_output_dir)` supporting both repo checkout and installed wheel."""
+    repo_demo = _project_root() / "examples" / "acme_refund_case"
+    if repo_demo.is_dir():
+        return repo_demo, _project_root() / ".runtime"
+    pkg_demo = Path(__file__).resolve().parent / "demo_data" / "acme_refund_case"
+    if pkg_demo.is_dir():
+        return pkg_demo, Path.cwd() / ".driftradar-demo"
+    return None, Path.cwd() / ".driftradar-demo"
+
+
 @app.command("scan")
 def scan_command(
     target: Path = typer.Argument(..., help="待扫描目录或单文件路径", exists=True),
@@ -49,7 +60,7 @@ def scan_command(
     invariants_out: Optional[Path] = typer.Option(
         None,
         "--invariants-out",
-        help="导出 invariants.v1.json 跨项目契约（供 PR-Autopsy / ChaosLLM 消费）",
+        help="导出 invariants.v1.json 跨项目契约（供 PR-Autopsy / ToxiLLM 等下游消费）",
     ),
     patch_out: Optional[Path] = typer.Option(
         None,
@@ -105,7 +116,11 @@ def scan_command(
 
     if diff:
         repo_dir = target if target.is_dir() else target.parent
-        changed = list_git_changed_files(repo_dir, diff)
+        try:
+            changed = list_git_changed_files(repo_dir, diff)
+        except RuntimeError as exc:
+            typer.echo(f"Git diff 失败: {exc}", err=True)
+            raise typer.Exit(code=2) from exc
         report = filter_report_by_changed_files(report, changed)
 
     console = Console()
@@ -214,10 +229,9 @@ def demo_command(
     no_files: bool = typer.Option(False, "--no-files", help="仅终端打印，不写出 .runtime 报告文件"),
 ) -> None:
     """运行内置 Acme SaaS 多语种多介质样例，输出并排 HTML、JSON、SARIF、补丁与 invariants.v1 契约。"""
-    root = _project_root()
-    demo_dir = root / "examples" / "acme_refund_case"
-    if not demo_dir.exists():
-        typer.echo(f"未找到内置样例目录: {demo_dir}", err=True)
+    demo_dir, out_root = resolve_demo_dir()
+    if demo_dir is None:
+        typer.echo("未找到内置 Acme 样例目录。", err=True)
         raise typer.Exit(code=2)
 
     compiler = DriftCompiler()
@@ -226,12 +240,12 @@ def demo_command(
     render_rich_terminal(report, console=console)
 
     if not no_files:
-        j_path = json_out or (root / ".runtime" / "demo_report.json")
-        h_path = html_out or (root / ".runtime" / "demo_report.html")
-        s_path = root / ".runtime" / "demo_report.sarif"
-        i_path = root / ".runtime" / "demo_invariants.v1.json"
-        p_path = root / ".runtime" / "demo_alignment.diff"
-        c_path = root / ".runtime" / "demo_pr_comment.md"
+        j_path = json_out or (out_root / "demo_report.json")
+        h_path = html_out or (out_root / "demo_report.html")
+        s_path = out_root / "demo_report.sarif"
+        i_path = out_root / "demo_invariants.v1.json"
+        p_path = out_root / "demo_alignment.diff"
+        c_path = out_root / "demo_pr_comment.md"
         write_json_report(report, j_path)
         write_html_report(report, h_path)
         write_sarif_report(report, s_path)
@@ -368,7 +382,14 @@ def serve_command(
     port: int = typer.Option(8785, "--port", help="监听端口"),
 ) -> None:
     """启动本地交互式 Web 工作台（扫仓 / 拖拽体检 / Z3 反例试算沙盒 / 豁免签收 / 漂移趋势）。"""
-    from drift_radar.web import run_server
+    try:
+        from drift_radar.web import run_server
+    except ImportError as exc:
+        typer.echo(
+            '启动 Web 工作台需要可选依赖，请先安装: pip install "drift-radar[web]"',
+            err=True,
+        )
+        raise typer.Exit(code=2) from exc
 
     Console().print(f"[bold green]DriftRadar 工作台已启动:[/bold green] http://{host}:{port}")
     run_server(target=target, host=host, port=port)

@@ -76,7 +76,7 @@ TOOLS: list[dict[str, Any]] = [
         "name": "drift_export_invariants",
         "description": (
             "Export the canonical `invariants.v1` JSON manifest (authoritative values, code aliases, "
-            "witness values) consumable by PR-Autopsy and ChaosLLM."
+            "witness values) consumable by PR-Autopsy and ToxiLLM."
         ),
         "inputSchema": {
             "type": "object",

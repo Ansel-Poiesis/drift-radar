@@ -449,7 +449,7 @@ def run_benchmark_suite() -> dict:
     total_ms = round(sum(r.elapsed_ms for r in results), 2)
 
     return {
-        "engine_version": "2.0.0",
+        "engine_version": "2.1.0",
         "scenarios": [asdict(r) for r in results],
         "summary": {
             "scenario_count": len(results),
@@ -470,7 +470,7 @@ def run_benchmark_suite() -> dict:
 
 def render_benchmark_markdown(payload: dict) -> str:
     lines = [
-        "# DriftRadar v2.0 Enterprise Benchmark Report",
+        "# DriftRadar v2.1 Enterprise Benchmark Report",
         "",
         "| Scenario | Media | Expected | Detected | Precision | Recall | F1 | Z3 Verified | Latency (ms) |",
         "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
@@ -498,7 +498,7 @@ def run_benchmark_cli(
 ) -> dict:
     payload = run_benchmark_suite()
     console = Console()
-    table = Table(title="DriftRadar v2.0 Enterprise Benchmark Suite", show_header=True, header_style="bold")
+    table = Table(title="DriftRadar v2.1 Enterprise Benchmark Suite", show_header=True, header_style="bold")
     table.add_column("Scenario", style="cyan")
     table.add_column("Media", justify="right")
     table.add_column("Exp / Det", justify="right")

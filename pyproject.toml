@@ -104,3 +104,6 @@ drift-radar = "drift_radar.cli:main"
 [tool.setuptools.packages.find]
 where = ["."]
 include = ["drift_radar*"]
+
+[tool.setuptools.package-data]
+drift_radar = ["demo_data/**/*"]

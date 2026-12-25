@@ -278,6 +278,74 @@ class TestV21WorkbenchAndEnterprise(unittest.TestCase):
             self.assertEqual(len(report.findings), 0, f"Unexpected false positives: {report.findings}")
             self.assertNotIn("reports/noisy_eval.md", {a.path for a in report.artifacts})
 
+    def test_corrupt_files_isolated_without_crashing_scan(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # Valid contradicting pair
+            (root / "policy.md").write_text("客户在 7 天内可申请全额退款。\n", encoding="utf-8")
+            (root / "service.py").write_text("MAX_REFUND_WINDOW_DAYS = 14\n", encoding="utf-8")
+            # Deliberately corrupt binary & malformed files
+            (root / "broken.pdf").write_bytes(b"%PDF-1.4\x00corrupt-garbage")
+            (root / "broken.docx").write_bytes(b"not-a-valid-zip-docx")
+            (root / "broken.xlsx").write_bytes(b"not-a-valid-zip-xlsx")
+            (root / "broken.yaml").write_text(":::invalid: [yaml\n", encoding="utf-8")
+            (root / "garbage.py").write_bytes(b"\xff\xfe\x00\x00def broken(:\n")
+
+            report = DriftCompiler().scan(root)
+            self.assertGreaterEqual(len(report.findings), 1)
+            self.assertTrue(any(f.concept_key == "refund.window_days" for f in report.findings))
+            self.assertGreaterEqual(len(report.warnings), 2)
+
+    def test_z3_deadlock_detected_inside_one_cohort_despite_disjoint_sibling(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "policy.md").write_text(
+                "VIP 客户在 30 天内可申请全额退款。\n"
+                "普通用户在 7 天内可申请全额退款。\n",
+                encoding="utf-8",
+            )
+            (root / "gateway.py").write_text(
+                "def check(customer_tier: str, refund_days: int) -> bool:\n"
+                "    if customer_tier == 'standard':\n"
+                "        return refund_days >= 15\n"
+                "    return True\n",
+                encoding="utf-8",
+            )
+            report = DriftCompiler().scan(root)
+            self.assertGreaterEqual(len(report.deadlocks), 1, "Standard-cohort deadlock was masked by VIP cohort")
+            self.assertTrue(
+                any(dl.get("cohort_context", {}).get("customer_tier") == "standard" for dl in report.deadlocks)
+            )
+
+    def test_acme_full_patch_apply_eliminates_all_five_convergent_concepts(self) -> None:
+        from drift_radar.patcher import apply_report_patches
+
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp) / "acme"
+            demo_src = Path(__file__).resolve().parent.parent / "examples" / "acme_refund_case"
+            shutil.copytree(demo_src, work)
+
+            r1 = DriftCompiler().scan(work)
+            res = apply_report_patches(r1, root_dir=work, dry_run=False)
+            self.assertGreater(res.edits_applied, 20)
+            self.assertEqual(res.edits_skipped, 0)
+
+            r2 = DriftCompiler().scan(work)
+            remaining_concepts = {f.concept_key for f in r2.findings}
+            # All 5 non-calendar concepts must converge to 0 conflicts across all 6 files
+            for concept in (
+                "refund.auto_approve_limit",
+                "refund.cancellation_fee_rate",
+                "refund.custom_deployment_eligible",
+                "subscription.renewal_notice_days",
+                "policy.version",
+            ):
+                self.assertNotIn(concept, remaining_concepts, f"{concept} still has conflicts: {r2.findings}")
+            # And billing_service.py must have zero intra-file self-contradictions
+            self.assertFalse(
+                any(f.left.source.path == f.right.source.path == "billing_service.py" for f in r2.findings)
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

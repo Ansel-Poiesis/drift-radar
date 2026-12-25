@@ -1,4 +1,4 @@
-"""Cross-project `invariants.v1` contract exporter for PR-Autopsy and ChaosLLM interop."""
+"""Cross-project `invariants.v1` contract exporter for PR-Autopsy and ToxiLLM interop."""
 
 from __future__ import annotations
 

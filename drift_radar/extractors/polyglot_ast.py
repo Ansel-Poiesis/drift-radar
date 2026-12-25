@@ -323,33 +323,86 @@ class GoCodeExtractor(BaseExtractor):
         self, lines: list[str], rel_path: str, registry: ConceptRegistry, *, method: str
     ) -> list[AtomicInvariant]:
         out: list[AtomicInvariant] = []
+        active_conds: list[ConditionPredicate] = []
+        cond_re = re.compile(
+            r"\bif\s*\(?\s*(?P<var>[A-Za-z_][A-Za-z0-9_]*)\s*(?P<op>==|!=|<=|>=|<|>)\s*(?:\"([^\"]+)\"|'([^']+)'|(-?\d+(?:\.\d+)?))"
+        )
+        cmp_re = re.compile(
+            r"\b(?P<name>[A-Za-z_][A-Za-z0-9_]*)\s*(?P<op><=|>=|<|>|==|!=)\s*(?P<num>\d+(?:\.\d+)?)\b"
+        )
         for lineno, raw_line in enumerate(lines, start=1):
-            m = _FALLBACK_ASSIGN_RE.search(raw_line)
-            if not m:
+            stripped = raw_line.strip()
+            if stripped == "}":
+                active_conds = []
                 continue
-            ident = m.group("name")
-            snake = _camel_to_snake(ident)
-            spec = registry.match_code_identifier(snake) or registry.match_code_identifier(ident)
-            lit = _clean_numeric_literal(m.group("val"))
-            if spec and lit is not None:
+            cm_if = cond_re.search(raw_line)
+            if cm_if:
+                c_val = cm_if.group(3) or cm_if.group(4) or (float(cm_if.group(5)) if cm_if.group(5) else None)
+                if c_val is not None:
+                    cp = normalize_code_condition(cm_if.group("var"), cm_if.group("op"), c_val)
+                    if cp is not None:
+                        active_conds = [cp]
+
+            m = _FALLBACK_ASSIGN_RE.search(raw_line)
+            if m:
+                ident = m.group("name")
+                snake = _camel_to_snake(ident)
+                spec = registry.match_code_identifier(snake) or registry.match_code_identifier(ident)
+                lit = _clean_numeric_literal(m.group("val"))
+                if spec and lit is not None:
+                    qty = _build_quantity(
+                        spec, lit, operator=spec.default_operator, ident=snake, comment=raw_line, companion_tax_basis=None
+                    )
+                    if qty:
+                        out.append(
+                            AtomicInvariant(
+                                concept_key=spec.key,
+                                concept_label=spec.label,
+                                conditions=list(active_conds),
+                                quantity=qty,
+                                source=ArtifactSource(
+                                    path=rel_path,
+                                    medium=MediumType.CODE,
+                                    line_start=lineno,
+                                    line_end=lineno,
+                                    symbol=ident,
+                                    excerpt=stripped[:240],
+                                ),
+                                extraction_method=method,
+                                confidence=0.88,
+                            )
+                        )
+                        continue
+
+            for cm in cmp_re.finditer(raw_line):
+                ident = cm.group("name")
+                snake = _camel_to_snake(ident)
+                spec = registry.match_code_identifier(snake) or registry.match_code_identifier(ident)
+                if spec is None:
+                    continue
+                op = normalize_operator(cm.group("op"), default=spec.default_operator)
+                num = float(cm.group("num"))
+                if num == 0.0 and op in {Operator.GTE, Operator.GT}:
+                    continue
                 qty = _build_quantity(
-                    spec, lit, operator=spec.default_operator, ident=snake, comment=raw_line, companion_tax_basis=None
+                    spec, num, operator=op, ident=snake, comment=raw_line, companion_tax_basis=None
                 )
                 if qty:
                     out.append(
                         AtomicInvariant(
                             concept_key=spec.key,
                             concept_label=spec.label,
+                            conditions=list(active_conds),
                             quantity=qty,
                             source=ArtifactSource(
                                 path=rel_path,
                                 medium=MediumType.CODE,
                                 line_start=lineno,
                                 line_end=lineno,
-                                symbol=ident,
-                                excerpt=raw_line.strip()[:240],
+                                symbol=f"guard.{ident}",
+                                excerpt=stripped[:240],
                             ),
-                            extraction_method=method,
+                            extraction_method=method.replace("constant", "compare"),
                             confidence=0.88,
                         )
                     )

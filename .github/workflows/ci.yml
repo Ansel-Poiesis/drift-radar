@@ -7,7 +7,7 @@ on:
     branches: [main]
 
 jobs:
-  test-and-benchmark:
+  test-full-stack:
     runs-on: ubuntu-latest
     strategy:
       matrix:
@@ -15,16 +15,18 @@ jobs:
 
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Set up Python ${{ matrix.python-version }}
         uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python-version }}
 
-      - name: Install package with full AST/SMT/Office stack
+      - name: Install full stack (AST, Z3 SMT, Office, PDF, Web, Build)
         run: |
           python -m pip install --upgrade pip
-          python -m pip install -e ".[ast,smt,office,pdf,dev]"
+          python -m pip install -e ".[ast,smt,office,pdf,web,dev]"
 
       - name: Run full unit test suite
         run: python -B -X utf8 -m unittest discover -s tests -v
@@ -38,8 +40,35 @@ jobs:
       - name: Build sdist and wheel
         run: python -B -X utf8 -m build --no-isolation
 
-      - name: Verify demo & SARIF generation
+      - name: Verify demo, SARIF, diff & PR comment outputs
         run: |
           python -B -X utf8 -m drift_radar demo
           test -f .runtime/demo_report.sarif
           test -f .runtime/demo_alignment.diff
+          test -f .runtime/demo_pr_comment.md
+
+  test-minimal-wheel:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Build wheel and install core-only (no optional extras)
+        run: |
+          python -m pip install --upgrade pip build
+          python -m build --no-isolation
+          python -m pip install dist/*.whl
+
+      - name: Verify installed CLI works from outside repo directory without optional extras
+        run: |
+          mkdir -p /tmp/driftradar-smoke && cd /tmp/driftradar-smoke
+          drift-radar demo
+          test -f .driftradar-demo/demo_report.html
+          test -f .driftradar-demo/demo_report.sarif
+          test -f .driftradar-demo/demo_alignment.diff
+          drift-radar benchmark
+          ! drift-radar serve 2>&1 | grep -q "Traceback"

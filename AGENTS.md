@@ -1,46 +1,46 @@
-# DriftRadar · 独立研发入口
+# AGENTS.md — Contributor & Coding Agent Guide for DriftRadar
 
-**DriftRadar** 是独立开源级的跨介质企业业务不变量与“自相矛盾”编译器（Cross-Medium Enterprise Business Invariant & Contradiction Compiler），现役真源位于 `C:/Ansel_Work/05-自研工具/DriftRadar/`，并通过目录联接保持 `C:/Ansel_Work/06-找工作/04-作品集与外发/micro_cases/drift-radar` 与企业 AI 可靠性四件套（`PR-Autopsy` / `ChaosLLM` / `ContextMRI`）零断链互通。
+**DriftRadar** is a cross-medium enterprise business invariant and self-contradiction compiler powered by Tree-sitter AST, sqlglot, and Z3 SMT.
 
-## 核心定位与设计边界
+## Architecture Boundaries & Engineering Rules
 
-1. **Neuro-Symbolic 确定性核心**：LLM（如开启 `--discover-llm`）只做语义概念候选与开放域聚类；所有单位/税基/极性换算、区间与多维条件 SMT/Z3 求解、反例见证合成及冲突裁决必须 100% 确定性离线可复现。
-2. **可选重依赖 + 零依赖优雅回退**：Tree-sitter 真 AST、Z3 SMT、`pymupdf`、`openpyxl`、`python-docx` 作为可选或标准增强层，环境缺省时仍能明确降级并保证核心确定性测试全绿。
-3. **安全修改边界**：任何 `--apply` 自动对齐补丁必须默认走 `--dry-run` 预览或生成标准 Unified Diff，实写落盘走同目录原子写替换并保留精确范围校验，严禁盲改未确认文件。
-4. **跨项目契约兼容**：`invariants.v1.json` 字段与 `python -B -X utf8 -m drift_radar mcp` 只读 `stdio` MCP 工具契约对外保持向后兼容，改动后须同时回归兄弟仓互连测试。
+1. **Neuro-Symbolic Separation**: Optional LLM discovery (`--discover-llm`) and offline open-domain clustering (`--open-discovery`) only propose concept candidates. All unit/tax-basis/polarity normalization, cohort overlap proofs, Z3 SMT counterexample witnesses, and contradiction verdicts must remain 100% deterministic and offline.
+2. **Optional Heavy Dependencies with Graceful Fallback**: `tree-sitter*`, `sqlglot`, `z3-solver`, `openpyxl`, `python-docx`, `pymupdf`, and `fastapi`/`uvicorn` are optional extras. Core CLI commands (`scan`, `demo`, `init`, `trend`, `suppress`, `benchmark`, `mcp`) must degrade gracefully without crashing when optional extras are absent.
+3. **Fault Isolation**: A single malformed binary or encoding-broken file inside a repository must emit a warning in `ScanReport.warnings` without aborting the repository-wide scan.
+4. **Safe Patch Application**: Generated unified diffs must always anchor to the highest-authority overlapping baseline and never rewrite authoritative documents toward drifting code. Disk writes via `--apply` must validate source-line fingerprints and use same-directory `tmp + fsync + os.replace` atomic swaps.
+5. **Backwards-Compatible Contracts**: Keep the `invariants.v1` JSON schema (`drift_radar/interop.py`) and read-only `stdio` MCP tool contracts (`drift_radar/mcp_server.py`) backwards-compatible for downstream tooling (such as `PR-Autopsy`, `ToxiLLM`, and `ContextMRI`).
 
-## 常用开发与验证命令
+## Common Commands
 
-```powershell
-# 运行全量单测
+```bash
+# Run full automated test suite
 python -B -X utf8 -m unittest discover -s tests -v
 
-# 运行内置 6+ 介质样例（产出 JSON / HTML / SARIF / invariants.v1.json）
+# Run built-in 6-medium polyglot demo
 python -B -X utf8 -m drift_radar demo
 
-# 零配置扫描、生成配置与补丁预览
-python -B -X utf8 -m drift_radar init examples/acme_refund_case
-python -B -X utf8 -m drift_radar scan examples/acme_refund_case --patch-out .runtime/fix.diff
+# Zero-config scan, config bootstrap, and git-apply patch generation
+python -B -X utf8 -m drift_radar init ./target-repo
+python -B -X utf8 -m drift_radar scan ./target-repo --open-discovery --patch-out alignment.diff --record
 
-# 启动本地交互式 Web 工作台（扫仓 / 拖拽体检 / Z3 试算沙盒 / 豁免签收 / 漂移趋势）
-python -B -X utf8 -m drift_radar serve examples/acme_refund_case --port 8785
+# Drift trend & expiring suppressions
+python -B -X utf8 -m drift_radar trend ./target-repo
+python -B -X utf8 -m drift_radar suppress list ./target-repo
 
-# 记录 SQLite 漂移趋势与管理带到期日豁免
-python -B -X utf8 -m drift_radar scan examples/acme_refund_case --record
-python -B -X utf8 -m drift_radar trend examples/acme_refund_case
-python -B -X utf8 -m drift_radar suppress list examples/acme_refund_case
+# Launch interactive local Web workbench & Z3 sandbox
+python -B -X utf8 -m drift_radar serve ./examples/acme_refund_case --port 8785
 
-# 运行企业 Benchmark 评测
-python -B -X utf8 -m drift_radar.benchmark
+# Run 5-scenario enterprise benchmark
+python -B -X utf8 -m drift_radar benchmark
 
-# 启动只读 stdio MCP Server
+# Start read-only stdio MCP server
 python -B -X utf8 -m drift_radar mcp
 
-# 校验 PyPI 打包（sdist + wheel）
+# Verify clean sdist + wheel build
 python -B -X utf8 -m build --no-isolation
 ```
 
-## 发版与协作红线
+## Hygiene
 
-- 遵守 `C:/Ansel_Work/05-自研工具/AGENTS.md` 与 `dev-craft` 规范。
-- 推送 GitHub 公开仓、打 Tag、发布 PyPI / GitHub Release 前必须经先生当轮明确授权，并先做白名单敏感词与临时产物检查（`.runtime/`、`.references/` 不入仓）。
+- Never commit `.runtime/`, `.references/`, `.driftradar/`, `dist/`, `build/`, or `*.egg-info/`.
+- Any change to extractors, solver, patcher, or Web UI must include unit tests and end-to-end verification before release.

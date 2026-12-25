@@ -198,6 +198,7 @@ class DriftCompiler:
         symbol_table = ProjectSymbolTable.build(files, root_dir)
         all_invariants: list[AtomicInvariant] = []
         artifacts: list[ArtifactSummary] = []
+        warnings: list[str] = []
 
         binary_exts = {".pdf", ".docx", ".xlsx", ".xlsm"}
         for file_path in files:
@@ -205,9 +206,14 @@ class DriftCompiler:
             if extractor is None:
                 continue
             try:
-                extracted = extractor.extract(file_path, root_dir, registry, symbol_table=symbol_table)  # type: ignore[call-arg]
-            except TypeError:
-                extracted = extractor.extract(file_path, root_dir, registry)
+                try:
+                    extracted = extractor.extract(file_path, root_dir, registry, symbol_table=symbol_table)  # type: ignore[call-arg]
+                except TypeError:
+                    extracted = extractor.extract(file_path, root_dir, registry)
+            except Exception as exc:
+                rel_err = file_path.relative_to(root_dir).as_posix() if root_dir in file_path.parents or file_path == root_dir else file_path.name
+                warnings.append(f"跳过异常文件 {rel_err}: {type(exc).__name__}: {exc}")
+                continue
             if self.discoverer is not None and file_path.suffix.lower() not in binary_exts:
                 raw_text = file_path.read_text(encoding="utf-8-sig", errors="replace")
                 rel_p = file_path.relative_to(root_dir).as_posix()
@@ -309,6 +315,7 @@ class DriftCompiler:
             suppressed_findings=suppressed_findings,
             expired_suppressions=expired_suppressions,
             deadlocks=deadlocks,
+            warnings=warnings,
             stats=stats,
         )
 

@@ -202,7 +202,9 @@ def _capabilities() -> dict[str, bool]:
 def create_app(default_target: Optional[Path] = None) -> FastAPI:
     """Create the FastAPI interactive DriftRadar workbench application."""
     app = FastAPI(title="DriftRadar Workbench", version="2.1.0")
-    demo_fallback = Path(__file__).resolve().parent.parent / "examples" / "acme_refund_case"
+    repo_demo = Path(__file__).resolve().parent.parent / "examples" / "acme_refund_case"
+    pkg_demo = Path(__file__).resolve().parent / "demo_data" / "acme_refund_case"
+    demo_fallback = repo_demo if repo_demo.is_dir() else pkg_demo
     initial_target = (default_target or demo_fallback).resolve()
 
     # Keep the latest upload-scan report in memory so the Z3 sandbox works on uploaded files too
