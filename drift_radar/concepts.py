@@ -3,12 +3,78 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import fnmatch
 from pathlib import Path
 from typing import Optional
 
 import yaml
 
-from drift_radar.models import Operator
+from drift_radar.models import MediumType, Operator
+
+UNIT_SUFFIX_STRIP = (
+    "_usd",
+    "_eur",
+    "_gbp",
+    "_hkd",
+    "_jpy",
+    "_cny",
+    "_rmb",
+    "_mins",
+    "_minutes",
+    "_secs",
+    "_seconds",
+    "_ms",
+    "_hours",
+)
+
+
+@dataclass(frozen=True)
+class AuthorityPolicy:
+    """Declarative SSOT authority precedence loaded from `.driftradar.yaml`."""
+
+    paths: tuple[str, ...] = field(default_factory=tuple)
+    medium_order: tuple[str, ...] = ("doc", "table", "code", "prompt")
+
+    def path_rank(self, rel_path: str) -> int:
+        """Higher rank wins as canonical baseline; 0 if path matches no explicit rule."""
+        norm = rel_path.lstrip("./").replace("\\", "/")
+        total = len(self.paths)
+        for idx, pattern in enumerate(self.paths):
+            pat = pattern.strip().lstrip("./").replace("\\", "/")
+            if not pat:
+                continue
+            if fnmatch.fnmatch(norm, pat) or norm == pat or (
+                pat.endswith("/**") and norm.startswith(pat[:-3].rstrip("/") + "/")
+            ):
+                return total - idx
+        return 0
+
+    def medium_rank(self, medium: MediumType) -> int:
+        order = [m.lower() for m in self.medium_order]
+        val = medium.value.lower()
+        if val in order:
+            return len(order) - order.index(val)
+        return 0
+
+
+@dataclass(frozen=True)
+class CrossConceptAssertion:
+    """Declarative cross-concept relational invariant proved via Z3 SMT."""
+
+    id: str
+    expr: str
+    severity: str = "high"
+    message: str = ""
+
+
+@dataclass(frozen=True)
+class ProjectPolicyConfig:
+    """Project-level `.driftradar.yaml` governance policy."""
+
+    authority: AuthorityPolicy = field(default_factory=AuthorityPolicy)
+    assertions: tuple[CrossConceptAssertion, ...] = field(default_factory=tuple)
+    check_tier_monotonicity: bool = True
+    exclude: tuple[str, ...] = field(default_factory=tuple)
 
 
 @dataclass(frozen=True)
@@ -17,13 +83,14 @@ class ConceptSpec:
 
     key: str
     label: str
-    dimension: str  # duration | currency | rate | boolean | version
+    dimension: str  # duration | currency | rate | boolean | version | count
     default_operator: Operator = Operator.EQ
     code_aliases: tuple[str, ...] = field(default_factory=tuple)
     text_keywords: tuple[str, ...] = field(default_factory=tuple)
     yaml_keys: tuple[str, ...] = field(default_factory=tuple)
     csv_keys: tuple[str, ...] = field(default_factory=tuple)
     business_impact: str = "跨介质业务规则不一致，可能导致计费偏差、客诉或合规风险。"
+    tier_monotonicity: Optional[str] = None  # "higher_is_better" | "lower_is_better" | None
 
 
 DEFAULT_CONCEPTS: tuple[ConceptSpec, ...] = (
@@ -63,6 +130,7 @@ DEFAULT_CONCEPTS: tuple[ConceptSpec, ...] = (
             "退款窗口期",
         ),
         business_impact="客服/Agent 承诺的退款期限与代码拦截或财务制度不一致，极易引发超期客诉或误拒正常退款。",
+        tier_monotonicity="higher_is_better",
     ),
     ConceptSpec(
         key="refund.auto_approve_limit",
@@ -131,6 +199,7 @@ DEFAULT_CONCEPTS: tuple[ConceptSpec, ...] = (
             "违约金费率",
         ),
         business_impact="违约金比率或含税/不含税口径漂移会导致账单实收与合同约定出现系统性税差和金额纠纷。",
+        tier_monotonicity="lower_is_better",
     ),
     ConceptSpec(
         key="refund.custom_deployment_eligible",
@@ -211,6 +280,7 @@ DEFAULT_CONCEPTS: tuple[ConceptSpec, ...] = (
         yaml_keys=("sla_uptime_target", "uptime_sla"),
         csv_keys=("sla_uptime_target", "sla_uptime", "可用性目标"),
         business_impact="SLA 承诺与监控赔付阈值不一致，将触发非预期服务费抵扣或违约索赔。",
+        tier_monotonicity="higher_is_better",
     ),
     ConceptSpec(
         key="policy.version",
@@ -245,16 +315,81 @@ class ConceptRegistry:
             self._by_key[spec.key] = spec
 
     @classmethod
+    def _find_config_path(cls, project_root: Path) -> Optional[Path]:
+        for name in (".driftradar.yaml", ".driftradar.yml"):
+            p = project_root / name
+            if p.is_file():
+                return p
+        return None
+
+    @classmethod
+    def load_project_policy(cls, project_root: Path) -> ProjectPolicyConfig:
+        cfg_path = cls._find_config_path(project_root)
+        if cfg_path is None:
+            return ProjectPolicyConfig()
+        try:
+            data = yaml.safe_load(cfg_path.read_text(encoding="utf-8-sig")) or {}
+        except Exception:
+            return ProjectPolicyConfig()
+        if not isinstance(data, dict):
+            return ProjectPolicyConfig()
+
+        raw_auth = data.get("authority") or {}
+        paths: tuple[str, ...] = ()
+        medium_order: tuple[str, ...] = ("doc", "table", "code", "prompt")
+        if isinstance(raw_auth, dict):
+            raw_paths = raw_auth.get("paths") or []
+            if isinstance(raw_paths, list):
+                paths = tuple(str(p).strip() for p in raw_paths if str(p).strip())
+            raw_mo = raw_auth.get("medium_order")
+            if isinstance(raw_mo, list) and raw_mo:
+                medium_order = tuple(str(m).strip().lower() for m in raw_mo if str(m).strip())
+
+        assertions: list[CrossConceptAssertion] = []
+        raw_asserts = data.get("assertions") or []
+        if isinstance(raw_asserts, list):
+            for idx, item in enumerate(raw_asserts, start=1):
+                if isinstance(item, str) and item.strip():
+                    assertions.append(CrossConceptAssertion(id=f"ASSERT-{idx:02d}", expr=item.strip()))
+                elif isinstance(item, dict) and item.get("expr"):
+                    assertions.append(
+                        CrossConceptAssertion(
+                            id=str(item.get("id") or f"ASSERT-{idx:02d}"),
+                            expr=str(item["expr"]).strip(),
+                            severity=str(item.get("severity", "high")).strip().lower(),
+                            message=str(item.get("message", "")).strip(),
+                        )
+                    )
+
+        raw_ex = data.get("exclude") or []
+        excludes = tuple(str(g).strip() for g in raw_ex if str(g).strip()) if isinstance(raw_ex, list) else ()
+        check_mono = bool(data.get("check_tier_monotonicity", True))
+
+        return ProjectPolicyConfig(
+            authority=AuthorityPolicy(paths=paths, medium_order=medium_order),
+            assertions=tuple(assertions),
+            check_tier_monotonicity=check_mono,
+            exclude=excludes,
+        )
+
+    @classmethod
     def for_project(cls, project_root: Path) -> "ConceptRegistry":
         registry = cls()
-        config_path = project_root / ".driftradar.yaml"
-        if config_path.is_file():
-            data = yaml.safe_load(config_path.read_text(encoding="utf-8")) or {}
+        config_path = cls._find_config_path(project_root)
+        if config_path is not None:
+            try:
+                data = yaml.safe_load(config_path.read_text(encoding="utf-8-sig")) or {}
+            except Exception:
+                data = {}
+            if not isinstance(data, dict):
+                return registry
             for item in data.get("concepts", []):
                 if not isinstance(item, dict) or "key" not in item:
                     continue
                 op_raw = str(item.get("default_operator", "=="))
                 op = Operator(op_raw) if op_raw in {o.value for o in Operator} else Operator.EQ
+                mono_raw = item.get("tier_monotonicity")
+                mono = str(mono_raw).strip().lower() if mono_raw not in (None, "", "none") else None
                 spec = ConceptSpec(
                     key=str(item["key"]),
                     label=str(item.get("label", item["key"])),
@@ -270,6 +405,7 @@ class ConceptRegistry:
                             "跨介质业务规则不一致，可能导致业务执行偏差。",
                         )
                     ),
+                    tier_monotonicity=mono,
                 )
                 registry._by_key[spec.key] = spec
         return registry
@@ -280,18 +416,28 @@ class ConceptRegistry:
     def all_specs(self) -> list[ConceptSpec]:
         return list(self._by_key.values())
 
+    def _candidate_identifier_forms(self, name: str) -> list[str]:
+        norm = name.strip().lower().replace("-", "_")
+        forms = [norm]
+        for suf in UNIT_SUFFIX_STRIP:
+            if norm.endswith(suf) and len(norm) > len(suf) + 2:
+                stripped = norm[: -len(suf)]
+                if stripped not in forms:
+                    forms.append(stripped)
+        return forms
+
     def match_code_identifier(self, name: str) -> Optional[ConceptSpec]:
-        normalized = name.strip().lower()
-        for spec in self._by_key.values():
-            if normalized in spec.code_aliases or normalized == spec.key.replace(".", "_"):
-                return spec
+        for cand in self._candidate_identifier_forms(name):
+            for spec in self._by_key.values():
+                if cand in spec.code_aliases or cand == spec.key.replace(".", "_"):
+                    return spec
         return None
 
     def match_yaml_key(self, key: str) -> Optional[ConceptSpec]:
-        normalized = key.strip().lower()
-        for spec in self._by_key.values():
-            if normalized in spec.yaml_keys or normalized in spec.code_aliases:
-                return spec
+        for cand in self._candidate_identifier_forms(key):
+            for spec in self._by_key.values():
+                if cand in spec.yaml_keys or cand in spec.code_aliases:
+                    return spec
         return None
 
     def match_csv_metric(self, metric: str) -> Optional[ConceptSpec]:

@@ -37,6 +37,7 @@ class ConflictType(str, Enum):
     POLARITY_CONFLICT = "polarity_conflict"
     UNIT_BASIS_CONFLICT = "unit_basis_conflict"
     VERSION_DRIFT = "version_drift"
+    INVARIANT_VIOLATION = "invariant_violation"
 
 
 class Severity(str, Enum):
@@ -134,7 +135,14 @@ class NormalizedQuantity(BaseModel):
             unit_map = {
                 "calendar_day": "自然日",
                 "business_day": "工作日",
+                "minute": "分钟",
+                "second": "秒",
                 "cny": "元 (CNY)",
+                "usd": "USD",
+                "eur": "EUR",
+                "gbp": "GBP",
+                "hkd": "HKD",
+                "jpy": "JPY",
                 "percent": "%",
                 "count": "次",
             }
@@ -237,7 +245,7 @@ class ScanReport(BaseModel):
 
     project_root: str
     generated_at: str
-    engine_version: str = "2.1.0"
+    engine_version: str = "2.2.0"
     artifacts: list[ArtifactSummary] = Field(default_factory=list)
     invariants: list[AtomicInvariant] = Field(default_factory=list)
     findings: list[ContradictionFinding] = Field(default_factory=list)

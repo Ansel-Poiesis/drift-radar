@@ -801,6 +801,58 @@ def _tokens_match(a: frozenset[str], b: frozenset[str]) -> bool:
     return False
 
 
+def _extract_properties_open_candidates(
+    path: Path,
+    root_dir: Path,
+    covered_lines: set[tuple[str, int]],
+) -> list[OpenCandidate]:
+    rel_path = rel_posix_path(path, root_dir)
+    lines = path.read_text(encoding="utf-8-sig", errors="replace").splitlines()
+    out: list[OpenCandidate] = []
+    prop_re = re.compile(r"^\s*(?P<key>[A-Za-z0-9_.\-]+)\s*(?:=|:)\s*(?P<val>[^#!\n]*?)\s*(?:(?:#|!)(?P<comment>.*))?$")
+    for lineno, raw_line in enumerate(lines, start=1):
+        if (rel_path, lineno) in covered_lines:
+            continue
+        stripped = raw_line.strip()
+        if not stripped or stripped.startswith(("#", "!")):
+            continue
+        m = prop_re.match(raw_line)
+        if not m:
+            continue
+        key = m.group("key").strip()
+        leaf = key.split(".")[-1].replace("-", "_")
+        snake = _camel_to_snake(leaf)
+        if snake in NOISE_IDENTIFIERS or len(snake) < 4:
+            continue
+        if not any(h in snake for h in _BUSINESS_SUFFIX_HINTS):
+            continue
+        lit = _parse_literal(m.group("val").strip())
+        if not isinstance(lit, (bool, float, int)):
+            continue
+        comment = (m.group("comment") or "").strip()
+        dim, qty = _infer_dimension_and_quantity(snake, lit, comment)
+        if not dim or qty is None:
+            continue
+        tokens = frozenset(_tokenize_identifier(snake) | _tokenize_prose(comment)[0])
+        if not tokens:
+            continue
+        out.append(
+            OpenCandidate(
+                rel_path=rel_path,
+                medium=MediumType.CODE,
+                line_start=lineno,
+                symbol=f"prop.{key}",
+                excerpt=stripped[:240],
+                dimension=dim,
+                quantity=qty,
+                tokens=tokens,
+                raw_identifier=snake,
+                label_hint=_tokenize_prose(comment)[1] or snake.replace("_", " ").title(),
+            )
+        )
+    return out
+
+
 def discover_open_domain_invariants(
     files: list[Path],
     root_dir: Path,
@@ -812,7 +864,7 @@ def discover_open_domain_invariants(
     }
 
     candidates: list[OpenCandidate] = []
-    code_exts = {".py", ".ts", ".tsx", ".js", ".mjs", ".cjs", ".go", ".java"}
+    code_exts = {".py", ".ts", ".tsx", ".js", ".mjs", ".cjs", ".go", ".java", ".toml", ".properties"}
     doc_exts = {".md", ".markdown", ".txt", ".pdf", ".docx"}
     table_exts = {".csv", ".tsv", ".xlsx", ".xlsm"}
     cfg_exts = {".yaml", ".yml", ".json"}
@@ -820,7 +872,9 @@ def discover_open_domain_invariants(
     for fp in files:
         suf = fp.suffix.lower()
         name = fp.name.lower()
-        if suf in code_exts or name == ".env" or name.startswith(".env.") or name.endswith(".env"):
+        if suf == ".properties":
+            candidates.extend(_extract_properties_open_candidates(fp, root_dir, covered_lines))
+        elif suf in code_exts or name == ".env" or name.startswith(".env.") or name.endswith(".env"):
             candidates.extend(_extract_code_open_candidates(fp, root_dir, covered_lines))
         elif suf in doc_exts:
             candidates.extend(_extract_doc_open_candidates(fp, root_dir, covered_lines))

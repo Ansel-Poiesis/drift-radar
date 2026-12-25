@@ -1,12 +1,14 @@
-"""Reproducible multi-scenario enterprise benchmark suite for DriftRadar v2.0.
+"""Reproducible multi-scenario enterprise benchmark suite for DriftRadar v2.2.
 
 Measures precision, recall, F1, false-positive rate on hard negative suites,
-Z3 SMT proof coverage, and end-to-end latency across 5 realistic enterprise scenarios:
-  1. saas_refund_polyglot     — 7 heterogeneous media (Py/TS/SQL/OpenAPI/MD/YAML/CSV)
-  2. fintech_lending_smt      — Multi-cohort rules (disjoint cohorts + overlapping conflicts + UNSAT deadlock)
-  3. ecommerce_open_discovery — Zero-config unknown business rules across MD/Py/.env/CSV
-  4. clean_aligned_negative   — Unit-converted equivalents & disjoint branches (Ground Truth = 0)
-  5. pr_incremental_diff      — Real Git commit history PR diff scoping
+Z3 SMT proof coverage, and end-to-end latency across 7 realistic enterprise scenarios:
+  1. saas_refund_polyglot            — 5 heterogeneous media (MD/Py/OpenAPI/YAML/CSV)
+  2. fintech_lending_smt             — Multi-cohort rules (disjoint cohorts + overlapping conflicts + UNSAT deadlock)
+  3. ecommerce_open_discovery        — Zero-config unknown business rules across MD/Py/.env
+  4. clean_aligned_negative          — Unit-converted equivalents & disjoint branches (Ground Truth = 0)
+  5. pr_incremental_diff             — Real Git commit history PR diff scoping
+  6. spring_cloud_config_polyglot    — TOML + Spring .properties + K8s ConfigMap + USD/CNY + min/sec + custom SSOT authority
+  7. cross_concept_assertions_tiers  — Z3 cross-concept relational assertions + customer-tier privilege inversion
 """
 
 from __future__ import annotations
@@ -433,14 +435,160 @@ def _run_scenario_pr_diff() -> ScenarioBenchmarkResult:
         )
 
 
+def _run_scenario_spring_cloud_config() -> ScenarioBenchmarkResult:
+    with tempfile.TemporaryDirectory(prefix="dr_bench_cfg_") as tmp:
+        root = Path(tmp)
+        (root / "config").mkdir()
+        (root / ".driftradar.yaml").write_text(
+            "authority:\n"
+            "  paths:\n"
+            "    - 'config/policy.toml'\n"
+            "concepts:\n"
+            "  - key: session.timeout\n"
+            "    label: 会话超时时间\n"
+            "    dimension: duration\n"
+            "    default_operator: '<='\n"
+            "    code_aliases: [session_timeout, session_timeout_minutes, session_timeout_seconds]\n"
+            "    yaml_keys: [session_timeout, session_timeout_minutes, session_timeout_seconds]\n"
+            "    text_keywords: ['会话超时']\n",
+            encoding="utf-8",
+        )
+        (root / "config" / "policy.toml").write_text(
+            'policy_version = "v3.1"\n'
+            "[billing]\n"
+            "max_refund_window_days = 7\n"
+            "auto_approve_refund_limit_usd = 2000\n"
+            "session_timeout_minutes = 30\n",
+            encoding="utf-8",
+        )
+        (root / "application.properties").write_text(
+            "policy.version=v3.1\n"
+            "billing.auto-approve-refund-limit-cny=2000\n"
+            "auth.session-timeout-seconds=1800\n",  # 1800s == 30m -> 0 false positive!
+            encoding="utf-8",
+        )
+        (root / "k8s-configmap.yaml").write_text(
+            "apiVersion: v1\n"
+            "kind: ConfigMap\n"
+            "metadata:\n"
+            "  name: billing-rules\n"
+            "data:\n"
+            '  policy_version: "v3.1"\n'
+            '  MAX_REFUND_WINDOW_DAYS: "14"\n',
+            encoding="utf-8",
+        )
+
+        expected = [
+            ExpectedFinding(
+                "refund.auto_approve_limit",
+                "unit_basis_conflict",
+                "config/policy.toml",
+                "application.properties",
+            ),
+            ExpectedFinding(
+                "refund.window_days",
+                "value_conflict",
+                "config/policy.toml",
+                "k8s-configmap.yaml",
+            ),
+        ]
+
+        t0 = time.perf_counter()
+        report = DriftCompiler().scan(root)
+        elapsed = (time.perf_counter() - t0) * 1000.0
+        tp, fp, fn = _score_findings(expected, report.findings)
+        prec, rec, f1 = _metrics(tp, fp, fn)
+        return ScenarioBenchmarkResult(
+            name="spring_cloud_config_polyglot",
+            description="TOML/Properties/K8s + USD/CNY 币种冲突 + 30min=1800s 零误报",
+            media_count=len(report.artifacts),
+            expected_count=len(expected),
+            detected_count=len(report.findings),
+            true_positives=tp,
+            false_positives=fp,
+            false_negatives=fn,
+            precision=prec,
+            recall=rec,
+            f1=f1,
+            smt_verified=report.stats.get("smt_verified", 0),
+            deadlocks=len(report.deadlocks),
+            elapsed_ms=round(elapsed, 2),
+        )
+
+
+def _run_scenario_cross_concept_assertions() -> ScenarioBenchmarkResult:
+    with tempfile.TemporaryDirectory(prefix="dr_bench_assert_") as tmp:
+        root = Path(tmp)
+        (root / ".driftradar.yaml").write_text(
+            "concepts:\n"
+            "  - key: refund.max_single_amount\n"
+            "    label: 单笔退款最高限额\n"
+            "    dimension: currency\n"
+            "    default_operator: '<='\n"
+            "    code_aliases: [max_single_refund_amount]\n"
+            "    text_keywords: ['单笔退款最高限额', '最高退款限额']\n"
+            "assertions:\n"
+            "  - id: auto-within-max\n"
+            "    expr: 'refund.auto_approve_limit <= refund.max_single_amount'\n"
+            "    severity: critical\n"
+            "    message: '自动审批退款上限不得超过单笔退款最高限额'\n"
+            "  - id: notice-floor\n"
+            "    expr: 'subscription.renewal_notice_days >= 15'\n"
+            "    severity: high\n",
+            encoding="utf-8",
+        )
+        (root / "policy.md").write_text(
+            "- 制度版本：v4.0\n"
+            "VIP 客户 7 天内可申请全额退款。\n"
+            "普通客户 30 天内可申请全额退款。\n"  # Tier inversion: VIP 7 < Standard 30!
+            "单笔退款最高限额不超过 3000 元。\n"
+            "年度订阅需在到期前提前 30 天通知取消续费。\n",  # Passes notice-floor assertion!
+            encoding="utf-8",
+        )
+        (root / "limits.toml").write_text(
+            'policy_version = "v4.0"\n'
+            "auto_approve_refund_limit = 5000\n",  # Violates auto_approve <= max_single_amount (5000 > 3000)
+            encoding="utf-8",
+        )
+
+        expected = [
+            ExpectedFinding("refund.window_days", "invariant_violation", "policy.md", "policy.md"),
+            ExpectedFinding("refund.auto_approve_limit", "invariant_violation", "limits.toml", "policy.md"),
+        ]
+
+        t0 = time.perf_counter()
+        report = DriftCompiler().scan(root)
+        elapsed = (time.perf_counter() - t0) * 1000.0
+        tp, fp, fn = _score_findings(expected, report.findings)
+        prec, rec, f1 = _metrics(tp, fp, fn)
+        return ScenarioBenchmarkResult(
+            name="cross_concept_assertions_tiers",
+            description="Z3 跨概念关系断言 + VIP/普通层级权益倒挂检测",
+            media_count=len(report.artifacts),
+            expected_count=len(expected),
+            detected_count=len(report.findings),
+            true_positives=tp,
+            false_positives=fp,
+            false_negatives=fn,
+            precision=prec,
+            recall=rec,
+            f1=f1,
+            smt_verified=report.stats.get("smt_verified", 0),
+            deadlocks=len(report.deadlocks),
+            elapsed_ms=round(elapsed, 2),
+        )
+
+
 def run_benchmark_suite() -> dict:
-    """Execute all 5 enterprise benchmark scenarios and return structured aggregate metrics."""
+    """Execute all 7 enterprise benchmark scenarios and return structured aggregate metrics."""
     results = [
         _run_scenario_saas_polyglot(),
         _run_scenario_fintech_smt(),
         _run_scenario_open_discovery(),
         _run_scenario_clean_negative(),
         _run_scenario_pr_diff(),
+        _run_scenario_spring_cloud_config(),
+        _run_scenario_cross_concept_assertions(),
     ]
     total_tp = sum(r.true_positives for r in results)
     total_fp = sum(r.false_positives for r in results)
@@ -449,7 +597,7 @@ def run_benchmark_suite() -> dict:
     total_ms = round(sum(r.elapsed_ms for r in results), 2)
 
     return {
-        "engine_version": "2.1.0",
+        "engine_version": "2.2.0",
         "scenarios": [asdict(r) for r in results],
         "summary": {
             "scenario_count": len(results),
@@ -470,7 +618,7 @@ def run_benchmark_suite() -> dict:
 
 def render_benchmark_markdown(payload: dict) -> str:
     lines = [
-        "# DriftRadar v2.1 Enterprise Benchmark Report",
+        "# DriftRadar v2.2 Enterprise Benchmark Report",
         "",
         "| Scenario | Media | Expected | Detected | Precision | Recall | F1 | Z3 Verified | Latency (ms) |",
         "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
@@ -498,7 +646,7 @@ def run_benchmark_cli(
 ) -> dict:
     payload = run_benchmark_suite()
     console = Console()
-    table = Table(title="DriftRadar v2.1 Enterprise Benchmark Suite", show_header=True, header_style="bold")
+    table = Table(title="DriftRadar v2.2 Enterprise Benchmark Suite", show_header=True, header_style="bold")
     table.add_column("Scenario", style="cyan")
     table.add_column("Media", justify="right")
     table.add_column("Exp / Det", justify="right")

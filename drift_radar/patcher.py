@@ -223,6 +223,7 @@ def enrich_findings_with_patches(
     findings: list[ContradictionFinding],
     root_dir: Path,
     invariants: Optional[list[AtomicInvariant]] = None,
+    authority=None,
 ) -> None:
     """Attach concrete single-line rewrites (including same-file corroborating lines & tax flags) and unified diffs."""
     from drift_radar.engine import _authority_sort_key
@@ -259,10 +260,12 @@ def enrich_findings_with_patches(
         invs_by_file_concept[(inv.source.path, inv.concept_key)].append(inv)
     for k, grp in grouped.items():
         ranked = sorted(grp, key=lambda x: (x.source.path, x.source.line_start))
-        ranked.sort(key=_authority_sort_key, reverse=True)
+        ranked.sort(key=lambda x: _authority_sort_key(x, authority), reverse=True)
         ranked_by_key[k] = ranked
 
     for f in findings:
+        if f.conflict_type == ConflictType.INVARIANT_VIOLATION:
+            continue
         candidates = ranked_by_key.get((f.concept_key, f.left.scope), [])
         finding_diffs: list[str] = []
         extra_suggestions: list[PatchSuggestion] = []

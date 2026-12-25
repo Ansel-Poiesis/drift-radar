@@ -7,7 +7,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional
 
-from drift_radar.concepts import ConceptRegistry
+from drift_radar.concepts import AuthorityPolicy, ConceptRegistry, ProjectPolicyConfig
 from drift_radar.extractors.base import ExtractorRegistry
 from drift_radar.llm_discovery import SemanticDiscoverer, materialize_discovered_invariants
 from drift_radar.models import (
@@ -26,6 +26,8 @@ from drift_radar.normalizer import compare_version_tuples, normalize_version
 from drift_radar.smt_solver import (
     check_conditions_overlap,
     detect_concept_deadlocks,
+    detect_tier_inversions,
+    evaluate_cross_concept_assertions,
     solve_smt_conflict,
 )
 from drift_radar.suppressions import (
@@ -83,6 +85,10 @@ METHOD_PRIORITY: dict[str, int] = {
     "go_constant": 1,
     "java_constant": 1,
     "env_config": 1,
+    "toml_config": 1,
+    "properties_config": 1,
+    "yaml_config": 1,
+    "json_config": 1,
     "sql_metadata": 1,
     "doc_metadata": 1,
     "yaml_scalar": 1,
@@ -120,12 +126,20 @@ def _parse_version_sort_key(ver_str: Optional[str]) -> tuple[int, ...]:
     return (0,)
 
 
-def _authority_sort_key(inv: AtomicInvariant) -> tuple[str, tuple[int, ...], int, str]:
+def _authority_sort_key(
+    inv: AtomicInvariant,
+    authority: Optional[AuthorityPolicy] = None,
+) -> tuple[int, str, tuple[int, ...], int, str]:
     """Higher tuple means higher authoritative priority as canonical baseline."""
+    path_prio = authority.path_rank(inv.source.path) if authority is not None else 0
     eff = inv.source.effective_date or ""
     ver = _parse_version_sort_key(inv.source.doc_version)
-    med = MEDIUM_AUTHORITY.get(inv.source.medium, 0)
-    return (eff, ver, med, "")
+    med = (
+        authority.medium_rank(inv.source.medium)
+        if authority is not None
+        else MEDIUM_AUTHORITY.get(inv.source.medium, 0)
+    )
+    return (path_prio, eff, ver, med, "")
 
 
 def _is_upper_bound(op: Operator) -> bool:
@@ -193,6 +207,7 @@ class DriftCompiler:
         target_path = Path(target).resolve()
         root_dir = target_path.parent if target_path.is_file() else target_path
         registry = self.concept_registry or ConceptRegistry.for_project(root_dir)
+        policy_cfg = ConceptRegistry.load_project_policy(root_dir)
 
         files = self.discover_files(target_path)
         symbol_table = ProjectSymbolTable.build(files, root_dir)
@@ -244,7 +259,7 @@ class DriftCompiler:
             artifacts.append(
                 ArtifactSummary(
                     path=rel_path,
-                    medium=extractor.medium,
+                    medium=extracted[0].source.medium if extracted else extractor.medium,
                     invariant_count=len(extracted),
                     doc_version=doc_ver,
                     effective_date=eff_date,
@@ -271,7 +286,7 @@ class DriftCompiler:
         for idx, inv in enumerate(all_invariants, start=1):
             inv.id = f"INV-{idx:03d}"
 
-        findings, deadlocks = self._compile_contradictions(all_invariants, registry)
+        findings, deadlocks = self._compile_contradictions(all_invariants, registry, policy_cfg=policy_cfg)
 
         # Apply expiring ledger + inline suppressions (expired rules automatically re-trigger!)
         suppression_rules = load_ledger_suppressions(root_dir) + scan_inline_suppressions(files, root_dir)
@@ -283,7 +298,9 @@ class DriftCompiler:
             try:
                 from drift_radar.patcher import enrich_findings_with_patches
 
-                enrich_findings_with_patches(findings, root_dir, all_invariants)
+                enrich_findings_with_patches(
+                    findings, root_dir, all_invariants, authority=policy_cfg.authority
+                )
             except ImportError:
                 pass
 
@@ -303,12 +320,13 @@ class DriftCompiler:
             "polarity_conflict": sum(1 for f in findings if f.conflict_type == ConflictType.POLARITY_CONFLICT),
             "unit_basis_conflict": sum(1 for f in findings if f.conflict_type == ConflictType.UNIT_BASIS_CONFLICT),
             "version_drift": sum(1 for f in findings if f.conflict_type == ConflictType.VERSION_DRIFT),
+            "invariant_violation": sum(1 for f in findings if f.conflict_type == ConflictType.INVARIANT_VIOLATION),
         }
 
         return ScanReport(
             project_root=root_dir.as_posix(),
             generated_at=datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-            engine_version="2.1.0",
+            engine_version="2.2.0",
             artifacts=artifacts,
             invariants=all_invariants,
             findings=findings,
@@ -323,7 +341,10 @@ class DriftCompiler:
         self,
         invariants: list[AtomicInvariant],
         registry: ConceptRegistry,
+        policy_cfg: Optional[ProjectPolicyConfig] = None,
     ) -> tuple[list[ContradictionFinding], list[dict[str, Any]]]:
+        policy = policy_cfg or ProjectPolicyConfig()
+        auth_key = lambda inv: _authority_sort_key(inv, policy.authority)
         by_concept: dict[tuple[str, str], list[AtomicInvariant]] = defaultdict(list)
         for inv in invariants:
             by_concept[(inv.concept_key, inv.scope)].append(inv)
@@ -399,7 +420,7 @@ class DriftCompiler:
 
             # Step 2: Rank representatives by authority
             representatives.sort(key=lambda x: (x.source.path, x.source.line_start))
-            representatives.sort(key=_authority_sort_key, reverse=True)
+            representatives.sort(key=auth_key, reverse=True)
 
             # Check whether this concept contains multi-cohort scoped rules
             has_cohort_splits = any(bool(r.conditions) for r in representatives) and len(
@@ -483,6 +504,14 @@ class DriftCompiler:
                                 seen_pairs.add(pair_key)
                                 raw_findings.append(finding)
 
+        # Step 4: Z3 customer-tier monotonicity / privilege-inversion check & cross-concept assertions
+        if policy.check_tier_monotonicity:
+            raw_findings.extend(detect_tier_inversions(invariants, registry, authority_key_fn=auth_key))
+        if policy.assertions:
+            raw_findings.extend(
+                evaluate_cross_concept_assertions(invariants, policy.assertions, authority_key_fn=auth_key)
+            )
+
         raw_findings.sort(
             key=lambda f: (
                 -SEVERITY_RANK[f.severity],
@@ -550,6 +579,20 @@ class DriftCompiler:
             summary = (
                 f"{left.source.path} 要求「{qa.display_compact()}」，"
                 f"而 {right.source.path} 表述为「{qb.display_compact()}」，提前/延后时间极性完全相反。"
+            )
+
+        # 2.5 Currency unit mismatch (e.g. USD vs CNY, EUR vs USD)
+        elif qa.dimension == "currency" and qa.canonical_unit != qb.canonical_unit:
+            conflict_type = ConflictType.UNIT_BASIS_CONFLICT
+            severity = Severity.CRITICAL
+            title = (
+                f"{left.concept_label}币种口径冲突"
+                f"（{qa.canonical_unit.upper()} vs {qb.canonical_unit.upper()}）"
+            )
+            summary = (
+                f"{left.source.path} 按「{qa.display_compact()}」结算，"
+                f"而 {right.source.path} 按「{qb.display_compact()}」配置；"
+                f"不同币种混用将直接造成汇率量级偏差。"
             )
 
         # 3. Unit / tax-basis mismatch

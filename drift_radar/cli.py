@@ -9,7 +9,11 @@ import typer
 from rich.console import Console
 
 from drift_radar.engine import DriftCompiler
-from drift_radar.git_diff import filter_report_by_changed_files, list_git_changed_files
+from drift_radar.git_diff import (
+    filter_report_by_changed_files,
+    list_git_changed_files,
+    list_git_staged_files,
+)
 from drift_radar.history import default_history_db, get_drift_trend, record_scan_run
 from drift_radar.interop import write_invariants_manifest
 from drift_radar.llm_discovery import OpenAISemanticDiscoverer
@@ -28,7 +32,7 @@ from drift_radar.suppressions import (
 
 app = typer.Typer(
     name="drift-radar",
-    help="DriftRadar v2.1 — 跨介质企业业务不变量与自相矛盾编译器（Tree-sitter AST + Z3 SMT + Web 工作台）",
+    help="DriftRadar v2.2 — 跨介质企业业务不变量与自相矛盾编译器（Tree-sitter AST + Z3 SMT + 跨概念断言 + Web 工作台）",
     no_args_is_help=True,
     add_completion=False,
 )
@@ -77,6 +81,11 @@ def scan_command(
         "--diff",
         help="增量 PR 扫描范围（如 HEAD~1..HEAD），全仓建图但仅保留触达改动文件的冲突",
     ),
+    staged: bool = typer.Option(
+        False,
+        "--staged",
+        help="Git pre-commit 暂存区模式（全仓建图，仅保留触达 `git diff --cached` 暂存文件的冲突）",
+    ),
     open_discovery: bool = typer.Option(
         False,
         "--open-discovery",
@@ -114,10 +123,14 @@ def scan_command(
     compiler = DriftCompiler(discoverer=discoverer, open_discovery=open_discovery)
     report = compiler.scan(target)
 
-    if diff:
+    if diff or staged:
         repo_dir = target if target.is_dir() else target.parent
+        changed: set[str] = set()
         try:
-            changed = list_git_changed_files(repo_dir, diff)
+            if diff:
+                changed |= list_git_changed_files(repo_dir, diff)
+            if staged:
+                changed |= list_git_staged_files(repo_dir)
         except RuntimeError as exc:
             typer.echo(f"Git diff 失败: {exc}", err=True)
             raise typer.Exit(code=2) from exc
@@ -393,6 +406,142 @@ def serve_command(
 
     Console().print(f"[bold green]DriftRadar 工作台已启动:[/bold green] http://{host}:{port}")
     run_server(target=target, host=host, port=port)
+
+
+@app.command("doctor")
+def doctor_command(
+    target: Path = typer.Argument(Path("."), help="待体检的项目目录", exists=True),
+    json_output: bool = typer.Option(False, "--json", help="以 JSON 格式输出体检结果"),
+) -> None:
+    """检查本地解析器/Z3 能力、.driftradar.yaml 策略语法、豁免台账与历史库健康状态。"""
+    import ast as _ast
+    import importlib.util
+    import json as _json
+    import re as _re
+    import sys as _sys
+
+    import yaml as _yaml
+    from rich.table import Table
+
+    from drift_radar import __version__
+    from drift_radar.concepts import ConceptRegistry
+    from drift_radar.smt_solver import Z3_AVAILABLE
+
+    root_dir = target.resolve() if target.is_dir() else target.resolve().parent
+    caps = {
+        "python": f"{_sys.version_info.major}.{_sys.version_info.minor}.{_sys.version_info.micro}",
+        "tomllib": True,
+        "z3_smt": Z3_AVAILABLE,
+        "tree_sitter": importlib.util.find_spec("tree_sitter") is not None,
+        "sqlglot": importlib.util.find_spec("sqlglot") is not None,
+        "excel": importlib.util.find_spec("openpyxl") is not None,
+        "word": importlib.util.find_spec("docx") is not None,
+        "pdf": importlib.util.find_spec("pymupdf") is not None or importlib.util.find_spec("fitz") is not None,
+        "web_workbench": importlib.util.find_spec("fastapi") is not None and importlib.util.find_spec("uvicorn") is not None,
+    }
+
+    issues: list[str] = []
+    cfg_path = ConceptRegistry._find_config_path(root_dir)
+    cfg_summary: dict[str, object] = {"present": cfg_path is not None, "path": cfg_path.as_posix() if cfg_path else None}
+    if cfg_path is not None:
+        try:
+            raw_cfg = _yaml.safe_load(cfg_path.read_text(encoding="utf-8-sig"))
+            if raw_cfg is not None and not isinstance(raw_cfg, dict):
+                issues.append(f"{cfg_path.name} 顶层必须是 YAML Mapping 对象")
+        except Exception as exc:
+            issues.append(f"{cfg_path.name} YAML 语法错误: {exc}")
+
+        policy = ConceptRegistry.load_project_policy(root_dir)
+        reg = ConceptRegistry.for_project(root_dir)
+        invalid_asserts: list[str] = []
+        for a in policy.assertions:
+            rewritten = _re.sub(r"\b[a-z][a-z0-9_]*\.[a-z][a-z0-9_.]*\b", "__x__", a.expr)
+            try:
+                _ast.parse(rewritten, mode="eval")
+            except SyntaxError as exc:
+                invalid_asserts.append(f"{a.id}: {a.expr} ({exc.msg})")
+        if invalid_asserts:
+            issues.extend(f"断言语法无效 -> {msg}" for msg in invalid_asserts)
+
+        cfg_summary.update(
+            {
+                "concepts_total": len(reg.all_specs()),
+                "authority_paths": list(policy.authority.paths),
+                "medium_order": list(policy.authority.medium_order),
+                "assertions_count": len(policy.assertions),
+                "exclude_globs": list(policy.exclude),
+                "check_tier_monotonicity": policy.check_tier_monotonicity,
+            }
+        )
+
+    ledger_rules = load_ledger_suppressions(root_dir)
+    expired_rules = [r for r in ledger_rules if r.is_expired()]
+    if expired_rules:
+        issues.append(f".driftradar-ignore.yaml 中存在 {len(expired_rules)} 条已过期豁免（已自动恢复告警）")
+
+    trend = get_drift_trend(default_history_db(root_dir), limit=5)
+
+    payload = {
+        "version": __version__,
+        "target": root_dir.as_posix(),
+        "capabilities": caps,
+        "config": cfg_summary,
+        "suppressions": {
+            "total": len(ledger_rules),
+            "active": len(ledger_rules) - len(expired_rules),
+            "expired": len(expired_rules),
+        },
+        "history": {
+            "exists": trend["exists"],
+            "run_count": trend["run_count"],
+        },
+        "issues": issues,
+        "healthy": len(issues) == 0,
+    }
+
+    if json_output:
+        typer.echo(_json.dumps(payload, ensure_ascii=False, indent=2))
+        if issues:
+            raise typer.Exit(code=1)
+        return
+
+    console = Console()
+    tbl = Table(title=f"DriftRadar v{__version__} 环境与项目体检", show_header=True)
+    tbl.add_column("检查项", style="cyan")
+    tbl.add_column("状态")
+    tbl.add_column("详情")
+    for k, v in caps.items():
+        if isinstance(v, bool):
+            tbl.add_row(f"capability.{k}", "[green]READY[/green]" if v else "[yellow]FALLBACK[/yellow]", "已启用" if v else "可选扩展未安装")
+        else:
+            tbl.add_row(f"capability.{k}", "[green]READY[/green]", str(v))
+    tbl.add_row(
+        "project.config",
+        "[green]LOADED[/green]" if cfg_summary["present"] else "[dim]DEFAULT[/dim]",
+        (
+            f"concepts={cfg_summary.get('concepts_total')} | authority_paths={len(cfg_summary.get('authority_paths', []))} | assertions={cfg_summary.get('assertions_count')}"
+            if cfg_summary["present"]
+            else "未发现 .driftradar.yaml（使用内置概念与默认权威顺序）"
+        ),
+    )
+    tbl.add_row(
+        "project.suppressions",
+        "[yellow]EXPIRED[/yellow]" if expired_rules else "[green]OK[/green]",
+        f"共 {len(ledger_rules)} 条（生效 {len(ledger_rules) - len(expired_rules)} / 过期 {len(expired_rules)}）",
+    )
+    tbl.add_row(
+        "project.history_db",
+        "[green]ACTIVE[/green]" if trend["exists"] else "[dim]EMPTY[/dim]",
+        f"历史快照 {trend['run_count']} 次" if trend["exists"] else "尚未启用 --record",
+    )
+    console.print(tbl)
+
+    if issues:
+        console.print("\n[bold red]发现需关注问题:[/bold red]")
+        for item in issues:
+            console.print(f"  - {item}")
+        raise typer.Exit(code=1)
+    console.print("\n[bold green]体检通过：引擎与项目策略配置健康。[/bold green]")
 
 
 @app.command("mcp")

@@ -620,7 +620,7 @@ def render_workbench_html(*, default_target: str, capabilities: dict[str, bool])
     <header class="header">
       <div class="brand">
         <h1>DriftRadar 工作台</h1>
-        <span class="version-tag mono">v2.1.0</span>
+        <span class="version-tag mono">v2.2.0</span>
       </div>
       <div class="cap-row" aria-label="引擎能力探针">
         {cap_pills}
@@ -637,7 +637,7 @@ def render_workbench_html(*, default_target: str, capabilities: dict[str, bool])
     </section>
 
     <section class="drop-zone" id="drop-zone" aria-label="多文件拖拽体检区">
-      <span>将制度文档（MD / PDF / DOCX）、表格（CSV / XLSX）、代码（Py / TS / Go / Java / SQL）或 Prompt YAML 拖到此处即可即时体检</span>
+      <span>拖入文档（MD/PDF/DOCX）、表格（CSV/XLSX）、代码（Py/TS/Go/Java/SQL）、配置（TOML/Properties/OpenAPI）或 Prompt 即时体检</span>
       <div>
         <input type="file" id="file-picker" multiple style="display:none">
         <button type="button" class="btn small" id="pick-files-btn">选择多文件上传</button>
@@ -664,6 +664,7 @@ def render_workbench_html(*, default_target: str, capabilities: dict[str, bool])
 
     <!-- Tab 1: Findings -->
     <section class="tab-pane active" id="pane-findings">
+      <div id="warnings-slot"></div>
       <div id="deadlock-slot"></div>
       <div id="expired-slot"></div>
       <div class="filter-bar">
@@ -729,6 +730,8 @@ def render_workbench_html(*, default_target: str, capabilities: dict[str, bool])
         <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:10px;margin-bottom:14px;">
           <h2 style="margin:0;">聚合 Unified Diff（git apply 就绪）</h2>
           <div style="display:flex;flex-wrap:wrap;gap:8px;">
+            <button type="button" class="btn small" id="export-html-btn">导出 HTML 报告</button>
+            <button type="button" class="btn small" id="export-sarif-btn">导出 SARIF</button>
             <button type="button" class="btn small" id="copy-diff-btn">复制补丁</button>
             <button type="button" class="btn small" id="download-diff-btn">下载 alignment.diff</button>
             <button type="button" class="btn small" id="dry-apply-btn">预演应用（Dry Run）</button>
@@ -787,7 +790,8 @@ def render_workbench_html(*, default_target: str, capabilities: dict[str, bool])
       value_conflict: '数值阈值冲突',
       polarity_conflict: '极性方向冲突',
       unit_basis_conflict: '单位口径冲突',
-      version_drift: '版本滞后'
+      version_drift: '版本滞后',
+      invariant_violation: '跨概念/层级不变量违背'
     }};
     const MEDIUM_LABELS = {{
       code: '代码 Code',
@@ -799,7 +803,20 @@ def render_workbench_html(*, default_target: str, capabilities: dict[str, bool])
       if (!q) return '';
       if (q.dimension === 'boolean') return q.operator === 'allow' ? '允许 (ALLOW)' : '禁止 (FORBID)';
       if (q.dimension === 'version') return q.version_tuple ? 'v' + q.version_tuple.join('.') : q.raw_value;
-      const unitMap = {{ calendar_day: '自然日', business_day: '工作日', cny: '元 (CNY)', percent: '%', count: '次' }};
+      const unitMap = {{
+        calendar_day: '自然日',
+        business_day: '工作日',
+        minute: '分钟',
+        second: '秒',
+        cny: '元 (CNY)',
+        usd: 'USD',
+        eur: 'EUR',
+        gbp: 'GBP',
+        hkd: 'HKD',
+        jpy: 'JPY',
+        percent: '%',
+        count: '次'
+      }};
       const u = unitMap[q.canonical_unit] || q.canonical_unit || '';
       const num = typeof q.value === 'number' ? Number(q.value).toLocaleString('en-US', {{ maximumFractionDigits: 2 }}) : q.raw_value;
       const body = u === '%' ? (num + '%') : (u ? (num + ' ' + u) : num);
@@ -901,6 +918,14 @@ def render_workbench_html(*, default_target: str, capabilities: dict[str, bool])
     }}
 
     function renderDeadlocksAndExpired(report) {{
+      const warnSlot = document.getElementById('warnings-slot');
+      if (report.warnings && report.warnings.length) {{
+        warnSlot.innerHTML = '<div class="alert-panel warn"><div class="alert-title">解析容错警告（已安全跳过 ' + report.warnings.length + ' 个异常文件）</div><ul class="alert-list">' +
+          report.warnings.map(w => '<li>' + esc(w) + '</li>').join('') + '</ul></div>';
+      }} else {{
+        warnSlot.innerHTML = '';
+      }}
+
       const dlSlot = document.getElementById('deadlock-slot');
       if (report.deadlocks && report.deadlocks.length) {{
         dlSlot.innerHTML = '<div class="alert-panel"><div class="alert-title">Z3 SMT 形式化死锁告警（' + report.deadlocks.length + '）</div><ul class="alert-list">' +
@@ -1261,6 +1286,12 @@ def render_workbench_html(*, default_target: str, capabilities: dict[str, bool])
     document.getElementById('sb-phase').addEventListener('change', runSandbox);
     document.getElementById('sb-run-btn').addEventListener('click', runSandbox);
 
+    document.getElementById('export-html-btn').addEventListener('click', () => {{
+      window.location.href = '/api/export?format=html';
+    }});
+    document.getElementById('export-sarif-btn').addEventListener('click', () => {{
+      window.location.href = '/api/export?format=sarif';
+    }});
     document.getElementById('copy-diff-btn').addEventListener('click', async () => {{
       const txt = document.getElementById('patch-diff-box').textContent || '';
       await navigator.clipboard.writeText(txt);

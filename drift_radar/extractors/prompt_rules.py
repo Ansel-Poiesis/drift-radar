@@ -10,11 +10,13 @@ from typing import Any, Optional
 import yaml
 
 from drift_radar.concepts import ConceptRegistry, ConceptSpec
-from drift_radar.conditions import extract_text_conditions
+from drift_radar.conditions import deduplicate_conditions, extract_text_conditions
 from drift_radar.extractors.base import BaseExtractor, rel_posix_path
-from drift_radar.models import ArtifactSource, AtomicInvariant, MediumType, NormalizedQuantity, Operator
+from drift_radar.extractors.ts_js import _camel_to_snake, _parse_literal
+from drift_radar.models import ArtifactSource, AtomicInvariant, ConditionPredicate, MediumType, NormalizedQuantity, Operator
 from drift_radar.normalizer import (
     extract_quantity_from_clause,
+    infer_unit_from_identifier,
     normalize_boolean,
     normalize_currency,
     normalize_duration,
@@ -39,6 +41,52 @@ TEXT_RULE_KEYS = {
     "guidelines",
 }
 
+CONFIG_FILENAME_HINTS = (
+    "application",
+    "config",
+    "settings",
+    "values",
+    "helm",
+    "configmap",
+    "k8s",
+    "deployment",
+    "service",
+    "billing",
+)
+
+PROMPT_FILENAME_HINTS = (
+    "prompt",
+    "agent",
+    "assistant",
+    "bot",
+    "persona",
+    "llm",
+    "copilot",
+    "guardrail",
+)
+
+
+def _infer_yaml_json_medium(path: Path, raw_text: str) -> MediumType:
+    """Distinguish Agent Prompts (`PROMPT`) from Spring/Helm/K8s app configs (`CODE`)."""
+    fname = path.name.lower()
+    if any(h in fname for h in PROMPT_FILENAME_HINTS):
+        return MediumType.PROMPT
+    lowered = raw_text.lower()
+    if any(re.search(rf'(?:^|\n)\s*["\']?{re.escape(k)}["\']?\s*:', lowered) for k in TEXT_RULE_KEYS):
+        return MediumType.PROMPT
+    if re.search(r'(?:^|\n)\s*["\']?kind["\']?\s*:\s*["\']?configmap\b', lowered):
+        return MediumType.CODE
+    if any(h in fname for h in CONFIG_FILENAME_HINTS):
+        return MediumType.CODE
+    return MediumType.PROMPT
+
+
+def _prefix_conditions(path_parts: list[str]) -> list[ConditionPredicate]:
+    if not path_parts:
+        return []
+    joined = " ".join(p.replace("_", " ").replace("-", " ") for p in path_parts)
+    return deduplicate_conditions(extract_text_conditions(joined))
+
 
 class PromptRulesExtractor(BaseExtractor):
     """Extract business invariants from YAML/JSON agent prompts, rules, and tool parameter schemas."""
@@ -55,10 +103,11 @@ class PromptRulesExtractor(BaseExtractor):
         raw_text = path.read_text(encoding="utf-8-sig")
         raw_lines = raw_text.splitlines()
         rel_path = rel_posix_path(path, root_dir)
+        file_medium = _infer_yaml_json_medium(path, raw_text)
 
         if path.suffix.lower() == ".json":
-            return self._extract_json(raw_text, raw_lines, rel_path, registry)
-        return self._extract_yaml(raw_text, raw_lines, rel_path, registry)
+            return self._extract_json(raw_text, raw_lines, rel_path, registry, file_medium)
+        return self._extract_yaml(raw_text, raw_lines, rel_path, registry, file_medium)
 
     def _extract_yaml(
         self,
@@ -66,6 +115,7 @@ class PromptRulesExtractor(BaseExtractor):
         raw_lines: list[str],
         rel_path: str,
         registry: ConceptRegistry,
+        file_medium: MediumType = MediumType.PROMPT,
     ) -> list[AtomicInvariant]:
         try:
             root_node = yaml.compose(raw_text)
@@ -120,10 +170,10 @@ class PromptRulesExtractor(BaseExtractor):
             except (TypeError, ValueError):
                 return None
             if spec.dimension == "duration":
-                unit = "business_day" if "business" in prop_name.lower() or "工作日" in context else "days"
+                unit = infer_unit_from_identifier(prop_name, context, "duration")
                 return normalize_duration(num, unit, operator=op, context_text=context, raw_value=f"{raw_val} ({prop_name})")
             if spec.dimension == "currency":
-                unit = "万元" if "万元" in context else "CNY"
+                unit = infer_unit_from_identifier(prop_name, context, "currency")
                 return normalize_currency(num, unit, operator=op, context_text=context, raw_value=f"{raw_val} ({prop_name})")
             if spec.dimension == "rate":
                 return normalize_rate(num, "", operator=op, context_text=context, raw_value=str(raw_val))
@@ -228,9 +278,16 @@ class PromptRulesExtractor(BaseExtractor):
                             _extract_text_block(str(v_node.value), v_node.start_mark.line + 1, symbol)
                             continue
 
-                        spec = registry.match_yaml_key(key)
+                        spec = registry.match_yaml_key(key) or registry.match_code_identifier(
+                            _camel_to_snake(key.replace("-", "_"))
+                        )
                         if spec is not None:
                             val_py = yaml.safe_load(v_node.value)
+                            # Support K8s ConfigMap stringified scalars (e.g. MAX_REFUND_WINDOW_DAYS: "14")
+                            if isinstance(val_py, str) and spec.dimension not in {"version", "boolean"}:
+                                parsed_lit = _parse_literal(val_py)
+                                if parsed_lit is not None:
+                                    val_py = parsed_lit
                             qty = _build_schema_quantity(
                                 spec,
                                 key,
@@ -243,10 +300,11 @@ class PromptRulesExtractor(BaseExtractor):
                                     AtomicInvariant(
                                         concept_key=spec.key,
                                         concept_label=spec.label,
+                                        conditions=_prefix_conditions(path_parts),
                                         quantity=qty,
                                         source=ArtifactSource(
                                             path=rel_path,
-                                            medium=MediumType.PROMPT,
+                                            medium=file_medium,
                                             line_start=line_no,
                                             line_end=line_no,
                                             symbol=symbol,
@@ -254,7 +312,7 @@ class PromptRulesExtractor(BaseExtractor):
                                             doc_version=doc_version,
                                             effective_date=effective_date,
                                         ),
-                                        extraction_method="yaml_scalar",
+                                        extraction_method="yaml_config" if file_medium == MediumType.CODE else "yaml_scalar",
                                     )
                                 )
                     elif isinstance(v_node, yaml.SequenceNode):
@@ -292,6 +350,7 @@ class PromptRulesExtractor(BaseExtractor):
         raw_lines: list[str],
         rel_path: str,
         registry: ConceptRegistry,
+        file_medium: MediumType = MediumType.PROMPT,
     ) -> list[AtomicInvariant]:
         try:
             data = json.loads(raw_text)
@@ -375,19 +434,27 @@ class PromptRulesExtractor(BaseExtractor):
                                     )
                                 )
                     elif not isinstance(v, (dict, list)):
-                        spec = registry.match_yaml_key(k)
+                        spec = registry.match_yaml_key(k) or registry.match_code_identifier(
+                            _camel_to_snake(k.replace("-", "_"))
+                        )
                         if spec:
-                            qty = _normalize_json_scalar(spec, k, v, spec.default_operator, f"{k}: {v}")
+                            val_use = v
+                            if isinstance(v, str) and spec.dimension not in {"version", "boolean"}:
+                                parsed_lit = _parse_literal(v)
+                                if parsed_lit is not None:
+                                    val_use = parsed_lit
+                            qty = _normalize_json_scalar(spec, k, val_use, spec.default_operator, f"{k}: {v}")
                             if qty:
                                 line_no = _locate_line(f'"{k}"')
                                 invariants.append(
                                     AtomicInvariant(
                                         concept_key=spec.key,
                                         concept_label=spec.label,
+                                        conditions=_prefix_conditions(path_parts),
                                         quantity=qty,
                                         source=ArtifactSource(
                                             path=rel_path,
-                                            medium=MediumType.PROMPT,
+                                            medium=file_medium,
                                             line_start=line_no,
                                             line_end=line_no,
                                             symbol=".".join(path_parts + [k]),
@@ -395,7 +462,7 @@ class PromptRulesExtractor(BaseExtractor):
                                             doc_version=doc_version,
                                             effective_date=effective_date,
                                         ),
-                                        extraction_method="json_scalar",
+                                        extraction_method="json_config" if file_medium == MediumType.CODE else "json_scalar",
                                     )
                                 )
                     else:
@@ -422,9 +489,11 @@ def _normalize_json_scalar(
     if not isinstance(val, (int, float)) or isinstance(val, bool):
         return None
     if spec.dimension == "duration":
-        return normalize_duration(val, "days", operator=op, context_text=context, raw_value=f"{val} ({key})")
+        unit = infer_unit_from_identifier(key, context, "duration")
+        return normalize_duration(val, unit, operator=op, context_text=context, raw_value=f"{val} ({key})")
     if spec.dimension == "currency":
-        return normalize_currency(val, "CNY", operator=op, context_text=context, raw_value=f"{val} ({key})")
+        unit = infer_unit_from_identifier(key, context, "currency")
+        return normalize_currency(val, unit, operator=op, context_text=context, raw_value=f"{val} ({key})")
     if spec.dimension == "rate":
         return normalize_rate(val, "", operator=op, context_text=context, raw_value=str(val))
     if spec.dimension == "count":

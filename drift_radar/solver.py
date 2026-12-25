@@ -80,25 +80,48 @@ def quantity_to_interval(qty: NormalizedQuantity) -> Optional[Interval]:
 
 
 def _format_witness_value(val: float, qty: NormalizedQuantity) -> str:
-    if abs(val - round(val)) < 1e-6:
-        num = f"{int(round(val)):,}"
-    else:
-        num = f"{val:,.2f}".rstrip("0").rstrip(".")
+    display_val = val
+    unit_suffix = ""
 
     if qty.dimension == "currency":
-        return f"{num} 元"
-    if qty.dimension == "rate":
-        return f"{num}%"
-    if qty.dimension == "duration":
-        return f"{num} 自然日"
-    return num
+        curr_map = {
+            "cny": " 元",
+            "usd": " USD",
+            "eur": " EUR",
+            "gbp": " GBP",
+            "hkd": " HKD",
+            "jpy": " JPY",
+        }
+        unit_suffix = curr_map.get(qty.canonical_unit, f" {qty.canonical_unit.upper()}")
+    elif qty.dimension == "rate":
+        unit_suffix = "%"
+    elif qty.dimension == "duration":
+        if qty.canonical_unit == "minute":
+            display_val = val * 1440.0
+            unit_suffix = " 分钟"
+        elif qty.canonical_unit == "second":
+            display_val = val * 86400.0
+            unit_suffix = " 秒"
+        else:
+            unit_suffix = " 自然日"
+
+    if abs(display_val - round(display_val)) < 1e-6:
+        num = f"{int(round(display_val)):,}"
+    elif abs(display_val) < 0.01:
+        num = f"{display_val:.6f}".rstrip("0").rstrip(".")
+    else:
+        num = f"{display_val:,.2f}".rstrip("0").rstrip(".")
+    return f"{num}{unit_suffix}"
 
 
 def _pick_midpoint(a: float, b: float, dimension: str) -> float:
     lo, hi = min(a, b), max(a, b)
     mid = (lo + hi) / 2.0
-    if dimension in {"duration", "currency"} and (hi - lo) >= 2.0:
+    span = hi - lo
+    if dimension in {"duration", "currency"} and span >= 2.0:
         return float(round(mid))
+    if span < 0.05:
+        return round(mid, 6)
     return round(mid, 2)
 
 

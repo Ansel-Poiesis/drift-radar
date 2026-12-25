@@ -46,6 +46,7 @@ class ExtractorRegistry:
     @classmethod
     def default(cls) -> "ExtractorRegistry":
         from drift_radar.extractors.code_ast import CodeASTExtractor
+        from drift_radar.extractors.config_files import PropertiesConfigExtractor, TomlConfigExtractor
         from drift_radar.extractors.doc_policy import DocPolicyExtractor
         from drift_radar.extractors.openapi_env import EnvConfigExtractor, OpenAPIExtractor
         from drift_radar.extractors.polyglot_ast import GoCodeExtractor, JavaCodeExtractor
@@ -63,6 +64,8 @@ class ExtractorRegistry:
                 JavaCodeExtractor(),
                 SQLSchemaExtractor(),
                 EnvConfigExtractor(),
+                TomlConfigExtractor(),
+                PropertiesConfigExtractor(),
                 OpenAPIExtractor(),
                 DocPolicyExtractor(),
                 PromptRulesExtractor(),

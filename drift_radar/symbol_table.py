@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import ast
 import re
+import tomllib
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Optional
@@ -24,6 +25,18 @@ _TS_EXPORT_CONST_RE = re.compile(
 )
 _TS_OBJ_PROP_RE = re.compile(
     r"^\s*(?P<name>[A-Za-z_$][A-Za-z0-9_$]*)\s*:\s*(?P<val>true|false|'[^']*'|\"[^\"]*\"|-?\d+(?:[_\d]*)(?:\.\d+)?)\s*,?"
+)
+_GO_CONST_RE = re.compile(
+    r"^\s*(?:const\s+|var\s+)?(?P<name>[A-Za-z_][A-Za-z0-9_]*)\s*(?:[A-Za-z0-9_]+)?\s*=\s*"
+    r"(?P<val>true|false|\"[^\"]*\"|-?\d+(?:[_\d]*)(?:\.\d+)?)\s*(?://.*)?$"
+)
+_JAVA_CONST_RE = re.compile(
+    r"\b(?:(?:public|private|protected)\s+)?(?:static\s+)?final\s+[A-Za-z0-9_<>\[\]]+\s+"
+    r"(?P<name>[A-Za-z_][A-Za-z0-9_]*)\s*=\s*"
+    r"(?P<val>true|false|\"[^\"]*\"|-?\d+(?:[_\d]*)(?:\.\d+)?)[LlfFdD]?\s*;"
+)
+_PROP_KV_RE = re.compile(
+    r"^\s*(?P<key>[A-Za-z0-9_.\-]+)\s*(?:=|:)\s*(?P<val>[^#!\n]*?)\s*(?:(?:#|!).*)?$"
 )
 _ENV_KV_RE = re.compile(
     r"^\s*(?:export\s+)?(?P<key>[A-Za-z_][A-Za-z0-9_]*)\s*=\s*(?P<val>[^#\n]*?)\s*(?:#.*)?$"
@@ -91,6 +104,14 @@ class ProjectSymbolTable:
                 table._index_python(fp, rel)
             elif suf in {".ts", ".tsx", ".js", ".mjs", ".cjs"}:
                 table._index_ts_js(fp, rel)
+            elif suf == ".go":
+                table._index_go(fp, rel)
+            elif suf == ".java":
+                table._index_java(fp, rel)
+            elif suf == ".toml" and fname != "pyproject.toml":
+                table._index_toml(fp, rel)
+            elif suf == ".properties":
+                table._index_properties(fp, rel)
         return table
 
     def _register(self, entry: SymbolEntry) -> None:
@@ -183,6 +204,115 @@ class ProjectSymbolTable:
                 self._register(
                     SymbolEntry(
                         name=m.group("name"),
+                        value=val,
+                        source_path=rel,
+                        line_start=lno,
+                        module_stem=stem,
+                    )
+                )
+
+    def _index_go(self, fp: Path, rel: str) -> None:
+        try:
+            lines = fp.read_text(encoding="utf-8-sig", errors="replace").splitlines()
+        except OSError:
+            return
+        stem = fp.stem
+        in_const_block = False
+        for lno, raw in enumerate(lines, start=1):
+            stripped = raw.strip()
+            if not stripped or stripped.startswith("//"):
+                continue
+            if stripped.startswith("const ("):
+                in_const_block = True
+                continue
+            if in_const_block and stripped == ")":
+                in_const_block = False
+                continue
+            if not (in_const_block or stripped.startswith(("const ", "var "))):
+                continue
+            m = _GO_CONST_RE.match(raw)
+            if not m:
+                continue
+            val = _parse_scalar_str(m.group("val"))
+            if val is not None:
+                self._register(
+                    SymbolEntry(
+                        name=m.group("name"),
+                        value=val,
+                        source_path=rel,
+                        line_start=lno,
+                        module_stem=stem,
+                    )
+                )
+
+    def _index_java(self, fp: Path, rel: str) -> None:
+        try:
+            lines = fp.read_text(encoding="utf-8-sig", errors="replace").splitlines()
+        except OSError:
+            return
+        stem = fp.stem
+        for lno, raw in enumerate(lines, start=1):
+            stripped = raw.strip()
+            if not stripped or stripped.startswith(("//", "/*", "*")):
+                continue
+            for m in _JAVA_CONST_RE.finditer(raw):
+                val = _parse_scalar_str(m.group("val"))
+                if val is not None:
+                    self._register(
+                        SymbolEntry(
+                            name=m.group("name"),
+                            value=val,
+                            source_path=rel,
+                            line_start=lno,
+                            module_stem=stem,
+                        )
+                    )
+
+    def _index_toml(self, fp: Path, rel: str) -> None:
+        try:
+            data = tomllib.loads(fp.read_text(encoding="utf-8-sig", errors="replace"))
+        except Exception:
+            return
+        stem = fp.stem
+
+        def _walk(obj: Any) -> None:
+            if isinstance(obj, dict):
+                for k, v in obj.items():
+                    if isinstance(v, dict):
+                        _walk(v)
+                    elif isinstance(v, (bool, int, float, str)):
+                        self._register(
+                            SymbolEntry(
+                                name=str(k),
+                                value=v,
+                                source_path=rel,
+                                line_start=1,
+                                module_stem=stem,
+                            )
+                        )
+
+        _walk(data)
+
+    def _index_properties(self, fp: Path, rel: str) -> None:
+        try:
+            lines = fp.read_text(encoding="utf-8-sig", errors="replace").splitlines()
+        except OSError:
+            return
+        stem = fp.stem
+        for lno, raw in enumerate(lines, start=1):
+            stripped = raw.strip()
+            if not stripped or stripped.startswith(("#", "!")):
+                continue
+            m = _PROP_KV_RE.match(raw)
+            if not m:
+                continue
+            val = _parse_scalar_str(m.group("val"))
+            if val is not None:
+                key = m.group("key").strip()
+                leaf = key.split(".")[-1].replace("-", "_")
+                self._register(
+                    SymbolEntry(
+                        name=leaf,
                         value=val,
                         source_path=rel,
                         line_start=lno,

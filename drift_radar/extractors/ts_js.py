@@ -28,6 +28,7 @@ from drift_radar.models import (
 from drift_radar.normalizer import (
     detect_tax_basis,
     detect_temporal_polarity,
+    infer_unit_from_identifier,
     normalize_boolean,
     normalize_currency,
     normalize_duration,
@@ -131,7 +132,7 @@ def _build_quantity(
         return None
 
     if spec.dimension == "duration":
-        unit = "工作日" if ("business" in ctx.lower() or "working" in ctx.lower() or "工作日" in ctx) else "自然日"
+        unit = infer_unit_from_identifier(ident, comment, "duration")
         explicit_basis = "business_day" if unit == "工作日" else None
         pol = detect_temporal_polarity(ctx)
         qty = normalize_duration(
@@ -147,7 +148,7 @@ def _build_quantity(
         return qty
 
     if spec.dimension == "currency":
-        unit = "万元" if ("wan" in ident.lower() or "万元" in comment) else "元"
+        unit = infer_unit_from_identifier(ident, comment, "currency")
         return normalize_currency(
             value,
             unit,

@@ -24,6 +24,7 @@ from drift_radar.models import (
     Operator,
 )
 from drift_radar.normalizer import (
+    infer_unit_from_identifier,
     normalize_boolean,
     normalize_currency,
     normalize_duration,
@@ -348,7 +349,7 @@ class CodeASTExtractor(BaseExtractor):
                 return None
 
             if spec.dimension == "duration":
-                unit = "business_day" if "business" in lowered_name or "working" in lowered_name else "days"
+                unit = infer_unit_from_identifier(var_name, context_line, "duration")
                 if not basis and spec.key == "subscription.renewal_notice_days":
                     if "after" in lowered_name or "延后" in context_line:
                         basis = "after"
@@ -364,7 +365,7 @@ class CodeASTExtractor(BaseExtractor):
                 )
 
             if spec.dimension == "currency":
-                unit = "万元" if "wan" in lowered_name else "CNY"
+                unit = infer_unit_from_identifier(var_name, context_line, "currency")
                 return normalize_currency(
                     raw_val,
                     unit,

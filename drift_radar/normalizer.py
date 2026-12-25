@@ -111,8 +111,80 @@ NUMBER_UNIT_RE = re.compile(
 def parse_number(raw: str | int | float) -> float:
     if isinstance(raw, (int, float)):
         return float(raw)
-    cleaned = str(raw).replace(",", "").replace("¥", "").replace("￥", "").strip()
-    return float(cleaned)
+    cleaned = str(raw).replace(",", "")
+    for sym in ("US$", "HK$", "CN¥", "¥", "￥", "$", "€", "£"):
+        cleaned = cleaned.replace(sym, "")
+    return float(cleaned.strip())
+
+
+def detect_currency_code(unit: str = "", text: str = "") -> str:
+    """Detect canonical ISO currency code (`cny` default, plus `usd`/`eur`/`gbp`/`hkd`/`jpy`)."""
+    u = unit.strip().lower()
+    combined = f"{u} {text}".lower()
+
+    # Check explicit unit first
+    if u in {"usd", "us$", "$", "美元", "美金", "dollars", "dollar"}:
+        return "usd"
+    if u in {"eur", "€", "欧元", "euro", "euros"}:
+        return "eur"
+    if u in {"gbp", "£", "英镑", "pound", "pounds"}:
+        return "gbp"
+    if u in {"hkd", "hk$", "港币", "港元"}:
+        return "hkd"
+    if u in {"jpy", "日元", "yen"}:
+        return "jpy"
+    if u in {"cny", "rmb", "元", "万元", "万", "千元", "千", "人民币", "分", "¥", "￥"}:
+        # Still allow explicit foreign code in surrounding identifier/comment (e.g. `amount_usd` with default unit)
+        if not any(tok in u for tok in ("cny", "rmb", "人民币", "元", "万元", "¥", "￥")):
+            pass
+        else:
+            # Explicit CNY unit takes precedence unless caller passed placeholder default "元" with explicit _usd/_eur context
+            if u != "元":
+                return "cny"
+
+    # Check identifier suffixes or explicit prose symbols in context text
+    if re.search(r"(?:_usd\b|\busd\b|us\$\s*\d|\$\s*\d|美元|美金)", combined):
+        return "usd"
+    if re.search(r"(?:_eur\b|\beur\b|€\s*\d|欧元)", combined):
+        return "eur"
+    if re.search(r"(?:_gbp\b|\bgbp\b|£\s*\d|英镑)", combined):
+        return "gbp"
+    if re.search(r"(?:_hkd\b|\bhkd\b|hk\$\s*\d|港币|港元)", combined):
+        return "hkd"
+    if re.search(r"(?:_jpy\b|\bjpy\b|日元)", combined):
+        return "jpy"
+    return "cny"
+
+
+def infer_unit_from_identifier(ident: str, comment: str, dimension: str) -> str:
+    """Infer concrete duration or currency unit from a code/config identifier and comment."""
+    low_id = ident.lower()
+    ctx = f"{low_id} {comment}".lower()
+
+    if dimension == "duration":
+        if "business" in ctx or "working" in ctx or "工作日" in comment:
+            return "工作日"
+        if re.search(r"(?:_ms\b|millis|milliseconds?|毫秒)", ctx):
+            return "ms"
+        if re.search(r"(?:_sec(?:s|onds?)?\b|seconds?|秒)", ctx):
+            return "秒"
+        if re.search(r"(?:_min(?:s|utes?)?\b|minutes?|分钟)", ctx):
+            return "分钟"
+        if re.search(r"(?:_hours?\b|_hrs?\b|hours?|小时)", ctx):
+            return "小时"
+        if re.search(r"(?:_years?\b|_yrs?\b|years?|(?<!首)(?<!每)年)", ctx) and "年度" not in comment:
+            return "年"
+        return "自然日"
+
+    if dimension == "currency":
+        if "wan" in low_id or "万元" in comment:
+            return "万元"
+        code = detect_currency_code("", ctx)
+        if code != "cny":
+            return code.upper()
+        return "元"
+
+    return ""
 
 
 def detect_tax_basis(text: str, explicit_basis: Optional[str] = None) -> Optional[str]:
@@ -223,6 +295,31 @@ def normalize_duration(
         basis = "business_day"
         norm_val = num
         comparable = round(num * 7.0 / 5.0, 2)
+    elif any(k in u for k in ("毫秒", "millisecond")) or u == "ms":
+        canonical_unit = "second"
+        basis = "calendar"
+        norm_val = round(num / 1000.0, 6)
+        comparable = round(num / 86_400_000.0, 9)
+    elif any(k in u for k in ("秒", "second")) or u in {"s", "sec", "secs"}:
+        canonical_unit = "second"
+        basis = "calendar"
+        norm_val = round(num, 6)
+        comparable = round(num / 86_400.0, 9)
+    elif any(k in u for k in ("分钟", "minute")) or u in {"min", "mins"}:
+        canonical_unit = "minute"
+        basis = "calendar"
+        norm_val = round(num, 6)
+        comparable = round(num / 1440.0, 9)
+    elif any(k in u for k in ("小时", "hour")) or u in {"h", "hr", "hrs"}:
+        canonical_unit = "calendar_day"
+        basis = "calendar"
+        norm_val = round(num / 24.0, 6)
+        comparable = norm_val
+    elif any(k in u for k in ("年", "year")) or u in {"yr", "yrs"}:
+        canonical_unit = "calendar_day"
+        basis = "calendar"
+        norm_val = round(num * 365.0, 4)
+        comparable = norm_val
     elif any(k in u for k in ("周", "星期", "week")):
         canonical_unit = "calendar_day"
         basis = "calendar"
@@ -232,11 +329,6 @@ def normalize_duration(
         canonical_unit = "calendar_day"
         basis = "calendar"
         norm_val = round(num * 30.0, 4)
-        comparable = norm_val
-    elif any(k in u for k in ("小时", "hour")):
-        canonical_unit = "calendar_day"
-        basis = "calendar"
-        norm_val = round(num / 24.0, 4)
         comparable = norm_val
     else:
         canonical_unit = "calendar_day"
@@ -266,26 +358,29 @@ def normalize_currency(
     explicit_basis: Optional[str] = None,
     raw_value: Optional[str] = None,
 ) -> NormalizedQuantity:
-    """Normalize CNY amounts across 元 / 千元 / 万元 / 分."""
+    """Normalize monetary amounts across scales (元/千元/万元/分/k) and ISO currencies (CNY/USD/EUR/GBP/HKD/JPY)."""
     num = parse_number(value)
     u = unit.strip().lower()
 
     if u in {"万元", "万", "wan", "10k"}:
-        cny_val = round(num * 10000.0, 4)
+        scaled_val = round(num * 10000.0, 4)
     elif u in {"千元", "千", "k"}:
-        cny_val = round(num * 1000.0, 4)
+        scaled_val = round(num * 1000.0, 4)
+    elif u in {"百万", "million"}:
+        scaled_val = round(num * 1_000_000.0, 4)
     elif u in {"分", "cent", "cents"}:
-        cny_val = round(num / 100.0, 4)
+        scaled_val = round(num / 100.0, 4)
     else:
-        cny_val = round(num, 4)
+        scaled_val = round(num, 4)
 
+    currency_code = detect_currency_code(unit, f"{raw_value or ''} {context_text}")
     tax_basis = detect_tax_basis(context_text, explicit_basis)
     return NormalizedQuantity(
         raw_value=raw_value or f"{value} {unit}".strip(),
-        value=cny_val,
-        canonical_unit="cny",
+        value=scaled_val,
+        canonical_unit=currency_code,
         dimension="currency",
-        comparable_value=cny_val,
+        comparable_value=scaled_val,
         basis=tax_basis,
         operator=operator,
     )
@@ -422,8 +517,9 @@ def extract_quantity_from_clause(
 
     if dimension == "duration":
         m = re.search(
-            r"(\d+(?:\.\d+)?)\s*(个?工作日|自然日|天|日|周|星期|个?月|小时|"
-            r"business[_\s-]*days?|working[_\s-]*days?|calendar[_\s-]*days?|days?|weeks?|months?|hours?)",
+            r"(\d+(?:\.\d+)?)\s*(个?工作日|自然日|天|日|周|星期|个?月|小时|分钟|毫秒|秒|年|"
+            r"business[_\s-]*days?\b|working[_\s-]*days?\b|calendar[_\s-]*days?\b|days?\b|"
+            r"weeks?\b|months?\b|years?\b|hours?\b|minutes?\b|mins?\b|milliseconds?\b|ms\b|seconds?\b|secs?\b)",
             cleaned_no_gloss,
             re.IGNORECASE,
         )
@@ -440,21 +536,32 @@ def extract_quantity_from_clause(
         )
 
     if dimension == "currency":
-        m = re.search(
-            r"(?:¥|￥|RMB|CNY)?\s*(\d+(?:,\d{3})*(?:\.\d+)?)\s*(万元|万|千元|元|人民币|CNY|RMB|分|k)",
+        # Match explicit prefix symbol ($500, US$1,000, €200, £150, HK$500, ¥2000) or suffix unit (2000 元, 500 USD)
+        matched_curr = None
+        for cand in re.finditer(
+            r"(?P<prefix>US\$|HK\$|CN¥|¥|￥|\$|€|£|RMB\b|CNY\b|USD\b|EUR\b|GBP\b|HKD\b|JPY\b)?\s*"
+            r"(?P<num>\d+(?:,\d{3})*(?:\.\d+)?)\s*"
+            r"(?P<unit>万元|万|千元|元|人民币|美元|美金|欧元|英镑|港币|港元|日元|分|"
+            r"CNY\b|RMB\b|USD\b|EUR\b|GBP\b|HKD\b|JPY\b|k\b)?",
             cleaned_no_gloss,
             re.IGNORECASE,
-        )
-        if not m:
+        ):
+            if cand.group("prefix") or cand.group("unit"):
+                matched_curr = cand
+                break
+        if matched_curr is None:
             return None
-        op_seg = _local_operator_segment(cleaned_no_gloss, m.start(), m.end())
+        op_seg = _local_operator_segment(cleaned_no_gloss, matched_curr.start(), matched_curr.end())
         op = normalize_operator(op_seg, default=default_operator)
+        prefix = (matched_curr.group("prefix") or "").strip()
+        unit = (matched_curr.group("unit") or "").strip()
+        eff_unit = unit or prefix or "元"
         return normalize_currency(
-            m.group(1),
-            m.group(2),
+            matched_curr.group("num"),
+            eff_unit,
             operator=op,
-            context_text=cleaned,
-            raw_value=m.group(0).strip(),
+            context_text=f"{prefix} {unit} {cleaned}",
+            raw_value=matched_curr.group(0).strip(),
         )
 
     if dimension == "rate":

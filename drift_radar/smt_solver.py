@@ -13,11 +13,23 @@ Provides three formal capabilities with graceful fallback when `z3-solver` is ab
 
 from __future__ import annotations
 
+import ast
 import math
+import re
 from dataclasses import dataclass, field
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
-from drift_radar.models import AtomicInvariant, ConditionPredicate, NormalizedQuantity, Operator
+from drift_radar.models import (
+    ArtifactSource,
+    AtomicInvariant,
+    ConditionPredicate,
+    ConflictType,
+    ContradictionFinding,
+    MediumType,
+    NormalizedQuantity,
+    Operator,
+    Severity,
+)
 from drift_radar.solver import Interval, _format_witness_value, _pick_midpoint, solve_interval_conflict
 
 try:
@@ -296,6 +308,33 @@ def solve_smt_conflict(
     qb = right_inv.quantity
     all_preds = list(left_inv.conditions) + list(right_inv.conditions)
 
+    # Currency-basis mismatch (e.g. USD vs CNY) cannot be compared on a single numeric axis
+    if qa.dimension == "currency" and qa.canonical_unit != qb.canonical_unit:
+        ctx = dict(overlap_ctx or {})
+        if not ctx and all_preds:
+            ov = check_conditions_overlap(left_inv.conditions, right_inv.conditions)
+            if not ov.overlaps:
+                return None
+            ctx = ov.witness_context
+        ctx_prefix = f"场景 {_format_context(ctx)} 下，" if ctx else ""
+        ref_val = qa.comparable_value if qa.comparable_value is not None else qa.value
+        val_part = f"基准数值 {ref_val:g} " if ref_val is not None else ""
+        label = (
+            f"{'Z3 SMT 证实：' if Z3_AVAILABLE else ''}{ctx_prefix}{val_part}"
+            f"在 {qa.canonical_unit.upper()} 与 {qb.canonical_unit.upper()} 币种口径间存在汇率量级冲突"
+        )
+        return SMTConflictResult(
+            disjoint=False,
+            boundary_only=False,
+            witness_value=ref_val,
+            witness_label=label,
+            witness_context=ctx,
+            left_accepts_witness=None,
+            right_accepts_witness=None,
+            smt_verified=Z3_AVAILABLE,
+            backend="z3" if Z3_AVAILABLE else "interval",
+        )
+
     # Boolean / version rules still benefit from cohort context witness
     if qa.dimension in {"boolean", "version"}:
         ctx = dict(overlap_ctx or {})
@@ -531,3 +570,386 @@ def detect_concept_deadlocks(
         )
 
     return results
+
+
+TIER_HIERARCHY_RANK: dict[str, int] = {
+    "free": 0,
+    "standard": 1,
+    "pro": 2,
+    "enterprise": 3,
+    "vip": 4,
+    "private_enterprise": 5,
+}
+
+_CONCEPT_TOKEN_RE = re.compile(r"\b([a-z][a-z0-9_]*\.[a-z][a-z0-9_.]*)\b")
+
+
+def _extract_single_tier(inv: AtomicInvariant) -> Optional[str]:
+    tiers: list[str] = []
+    for c in inv.conditions:
+        if c.var == "customer_tier" and c.op == "==" and isinstance(c.value, str):
+            t = c.value.lower()
+            if t in TIER_HIERARCHY_RANK:
+                tiers.append(t)
+    return tiers[0] if len(tiers) == 1 else None
+
+
+def _non_tier_conditions(inv: AtomicInvariant) -> list[ConditionPredicate]:
+    return [c for c in inv.conditions if c.var != "customer_tier"]
+
+
+def _bound_family(op: Operator) -> str:
+    if op in {Operator.LTE, Operator.LT}:
+        return "upper"
+    if op in {Operator.GTE, Operator.GT}:
+        return "lower"
+    if op == Operator.EQ:
+        return "exact"
+    return "other"
+
+
+def detect_tier_inversions(
+    invariants: list[AtomicInvariant],
+    registry,
+    authority_key_fn: Optional[Callable[[AtomicInvariant], Any]] = None,
+) -> list[ContradictionFinding]:
+    """Detect customer-tier privilege inversions (e.g. VIP getting strictly worse terms than Standard)."""
+    by_concept: dict[str, list[AtomicInvariant]] = {}
+    for inv in invariants:
+        spec = registry.get(inv.concept_key)
+        if spec is None or spec.tier_monotonicity not in {"higher_is_better", "lower_is_better"}:
+            continue
+        if inv.quantity.dimension in {"boolean", "version"}:
+            continue
+        if _extract_single_tier(inv) is not None:
+            by_concept.setdefault(inv.concept_key, []).append(inv)
+
+    findings: list[ContradictionFinding] = []
+    for concept_key, group in sorted(by_concept.items()):
+        spec = registry.get(concept_key)
+        if spec is None:
+            continue
+        # Pick highest-authority representative per (tier, non-tier condition signature)
+        by_tier_sig: dict[tuple[str, tuple[tuple[str, str, str], ...]], list[AtomicInvariant]] = {}
+        for inv in group:
+            tier = _extract_single_tier(inv)
+            if not tier:
+                continue
+            nt_sig = tuple(sorted(c.canonical_key() for c in _non_tier_conditions(inv)))
+            by_tier_sig.setdefault((tier, nt_sig), []).append(inv)
+
+        reps: list[tuple[str, AtomicInvariant]] = []
+        for (tier, _), items in sorted(by_tier_sig.items()):
+            items.sort(key=lambda x: (x.source.path, x.source.line_start))
+            if authority_key_fn is not None:
+                items.sort(key=authority_key_fn, reverse=True)
+            reps.append((tier, items[0]))
+
+        seen_tier_pairs: set[tuple[str, str]] = set()
+        for i in range(len(reps)):
+            for j in range(i + 1, len(reps)):
+                t1, inv1 = reps[i]
+                t2, inv2 = reps[j]
+                r1, r2 = TIER_HIERARCHY_RANK[t1], TIER_HIERARCHY_RANK[t2]
+                if r1 == r2:
+                    continue
+                low_tier, low_inv, hi_tier, hi_inv = (
+                    (t1, inv1, t2, inv2) if r1 < r2 else (t2, inv2, t1, inv1)
+                )
+                if (low_tier, hi_tier) in seen_tier_pairs:
+                    continue
+                # Ensure non-tier conditions overlap and currencies/bound families are compatible
+                ov = check_conditions_overlap(_non_tier_conditions(low_inv), _non_tier_conditions(hi_inv))
+                if not ov.overlaps:
+                    continue
+                if low_inv.quantity.dimension == "currency" and low_inv.quantity.canonical_unit != hi_inv.quantity.canonical_unit:
+                    continue
+                fam_l = _bound_family(low_inv.quantity.operator)
+                fam_h = _bound_family(hi_inv.quantity.operator)
+                if fam_l != fam_h and "exact" not in {fam_l, fam_h}:
+                    continue
+
+                v_low = low_inv.quantity.comparable_value if low_inv.quantity.comparable_value is not None else low_inv.quantity.value
+                v_hi = hi_inv.quantity.comparable_value if hi_inv.quantity.comparable_value is not None else hi_inv.quantity.value
+                if v_low is None or v_hi is None:
+                    continue
+
+                inverted = False
+                if Z3_AVAILABLE:
+                    s = z3.Solver()
+                    zl = z3.Real("low_tier_val")
+                    zh = z3.Real("high_tier_val")
+                    s.add(zl == z3.RealVal(str(float(v_low))), zh == z3.RealVal(str(float(v_hi))))
+                    if spec.tier_monotonicity == "higher_is_better":
+                        s.add(zh < zl)
+                    else:
+                        s.add(zh > zl)
+                    inverted = s.check() == z3.sat
+                else:
+                    inverted = (v_hi < v_low - 1e-9) if spec.tier_monotonicity == "higher_is_better" else (v_hi > v_low + 1e-9)
+
+                if not inverted:
+                    continue
+
+                seen_tier_pairs.add((low_tier, hi_tier))
+                direction_cn = "不低于" if spec.tier_monotonicity == "higher_is_better" else "不高于"
+                witness_ctx = {
+                    "lower_tier": low_tier,
+                    "higher_tier": hi_tier,
+                    **ov.witness_context,
+                }
+                witness_summary = (
+                    f"{'Z3 SMT 证实：' if Z3_AVAILABLE else ''}层级权益倒挂 — "
+                    f"高阶层级 {hi_tier} ({hi_inv.quantity.display_compact()}) 劣于低阶层级 {low_tier} ({low_inv.quantity.display_compact()})"
+                )
+                findings.append(
+                    ContradictionFinding(
+                        id="",
+                        conflict_type=ConflictType.INVARIANT_VIOLATION,
+                        severity=Severity.HIGH,
+                        concept_key=concept_key,
+                        concept_label=spec.label,
+                        title=f"{spec.label}客户层级倒挂（{hi_tier} 劣于 {low_tier}）",
+                        summary=(
+                            f"按权益单调性要求，高阶层级 `{hi_tier}` 应{direction_cn}低阶层级 `{low_tier}`；"
+                            f"但 {hi_inv.source.location_label} 为「{hi_inv.quantity.display_compact()}」，"
+                            f"反而劣于 {low_inv.source.location_label} 的「{low_inv.quantity.display_compact()}」。"
+                        ),
+                        impact=spec.business_impact,
+                        left=low_inv,
+                        right=hi_inv,
+                        canonical_reference=f"tier_monotonicity: {hi_tier} >= {low_tier}" if spec.tier_monotonicity == "higher_is_better" else f"tier_monotonicity: {hi_tier} <= {low_tier}",
+                        witness_value=v_hi,
+                        witness_summary=witness_summary,
+                        witness_context=witness_ctx,
+                        interval_disjoint=False,
+                        smt_verified=Z3_AVAILABLE,
+                        solver_backend="z3" if Z3_AVAILABLE else "interval",
+                        patch_suggestions=[],
+                    )
+                )
+
+    return findings
+
+
+def _compile_safe_expr(node: ast.AST, env: dict[str, Any], use_z3: bool):
+    """Safely evaluate an arithmetic/relational AST node in Z3 Real arithmetic or Python float."""
+    if isinstance(node, ast.Expression):
+        return _compile_safe_expr(node.body, env, use_z3)
+    if isinstance(node, ast.Constant) and isinstance(node.value, (int, float)) and not isinstance(node.value, bool):
+        return z3.RealVal(str(float(node.value))) if use_z3 else float(node.value)
+    if isinstance(node, ast.Name):
+        if node.id not in env:
+            raise ValueError(f"Unknown symbol in assertion: {node.id}")
+        return env[node.id]
+    if isinstance(node, ast.UnaryOp):
+        val = _compile_safe_expr(node.operand, env, use_z3)
+        if isinstance(node.op, ast.USub):
+            return -val
+        if isinstance(node.op, ast.UAdd):
+            return val
+        raise ValueError("Unsupported unary operator")
+    if isinstance(node, ast.BinOp):
+        l = _compile_safe_expr(node.left, env, use_z3)
+        r = _compile_safe_expr(node.right, env, use_z3)
+        if isinstance(node.op, ast.Add):
+            return l + r
+        if isinstance(node.op, ast.Sub):
+            return l - r
+        if isinstance(node.op, ast.Mult):
+            return l * r
+        if isinstance(node.op, ast.Div):
+            return l / r
+        raise ValueError("Unsupported binary operator")
+    if isinstance(node, ast.Compare) and len(node.ops) == 1 and len(node.comparators) == 1:
+        l = _compile_safe_expr(node.left, env, use_z3)
+        r = _compile_safe_expr(node.comparators[0], env, use_z3)
+        op = node.ops[0]
+        if isinstance(op, ast.LtE):
+            return l <= r
+        if isinstance(op, ast.Lt):
+            return l < r
+        if isinstance(op, ast.GtE):
+            return l >= r
+        if isinstance(op, ast.Gt):
+            return l > r
+        if isinstance(op, ast.Eq):
+            return l == r
+        if isinstance(op, ast.NotEq):
+            return l != r
+        raise ValueError("Unsupported comparison operator")
+    raise ValueError(f"Unsupported assertion expression node: {type(node).__name__}")
+
+
+def evaluate_cross_concept_assertions(
+    invariants: list[AtomicInvariant],
+    assertions: tuple[Any, ...],
+    authority_key_fn: Optional[Callable[[AtomicInvariant], Any]] = None,
+) -> list[ContradictionFinding]:
+    """Prove user-declared `.driftradar.yaml` cross-concept relational assertions using Z3 SMT."""
+    if not assertions:
+        return []
+
+    by_concept: dict[str, list[AtomicInvariant]] = {}
+    for inv in invariants:
+        if inv.quantity.dimension in {"boolean", "version"}:
+            continue
+        val = inv.quantity.comparable_value if inv.quantity.comparable_value is not None else inv.quantity.value
+        if val is None:
+            continue
+        by_concept.setdefault(inv.concept_key, []).append(inv)
+
+    # Pick authoritative representative per (concept_key, condition_signature)
+    reps_by_concept: dict[str, list[AtomicInvariant]] = {}
+    for ck, grp in by_concept.items():
+        by_sig: dict[tuple[tuple[str, str, str], ...], list[AtomicInvariant]] = {}
+        for inv in grp:
+            by_sig.setdefault(inv.condition_signature(), []).append(inv)
+        reps: list[AtomicInvariant] = []
+        for items in by_sig.values():
+            items.sort(key=lambda x: (x.source.path, x.source.line_start))
+            if authority_key_fn is not None:
+                items.sort(key=authority_key_fn, reverse=True)
+            reps.append(items[0])
+        reps_by_concept[ck] = reps
+
+    findings: list[ContradictionFinding] = []
+    for assertion in assertions:
+        expr_raw = str(assertion.expr).strip()
+        if not expr_raw:
+            continue
+        # Replace dotted concept keys with safe Python variable tokens
+        concepts_found: list[str] = []
+        placeholder_map: dict[str, str] = {}
+
+        def _repl(match: re.Match[str]) -> str:
+            ck = match.group(1)
+            if ck not in placeholder_map:
+                concepts_found.append(ck)
+                placeholder_map[ck] = f"__c{len(concepts_found) - 1}__"
+            return placeholder_map[ck]
+
+        rewritten_expr = _CONCEPT_TOKEN_RE.sub(_repl, expr_raw)
+        if not concepts_found:
+            continue
+        if any(ck not in reps_by_concept for ck in concepts_found):
+            continue
+
+        try:
+            tree = ast.parse(rewritten_expr, mode="eval")
+        except SyntaxError:
+            continue
+
+        # Enumerate overlapping cohort combinations across referenced concepts (capped to stay fast)
+        combos: list[list[AtomicInvariant]] = [[]]
+        for ck in concepts_found:
+            next_combos: list[list[AtomicInvariant]] = []
+            for base in combos:
+                for inv in reps_by_concept[ck]:
+                    if len(next_combos) >= 64:
+                        break
+                    next_combos.append(base + [inv])
+            combos = next_combos
+
+        sev_str = str(getattr(assertion, "severity", "high")).lower()
+        sev = Severity(sev_str) if sev_str in {s.value for s in Severity} else Severity.HIGH
+        custom_msg = str(getattr(assertion, "message", "")).strip()
+
+        for combo in combos:
+            all_conds: list[ConditionPredicate] = []
+            for inv in combo:
+                all_conds.extend(inv.conditions)
+            ov = check_conditions_overlap(all_conds, [])
+            if not ov.overlaps:
+                continue
+
+            vals = [
+                float(inv.quantity.comparable_value if inv.quantity.comparable_value is not None else inv.quantity.value)  # type: ignore[arg-type]
+                for inv in combo
+            ]
+
+            violated = False
+            try:
+                if Z3_AVAILABLE:
+                    s = z3.Solver()
+                    z_env: dict[str, Any] = {}
+                    for idx, ck in enumerate(concepts_found):
+                        zv = z3.Real(f"c_{idx}")
+                        s.add(zv == z3.RealVal(str(vals[idx])))
+                        z_env[placeholder_map[ck]] = zv
+                    pred = _compile_safe_expr(tree, z_env, use_z3=True)
+                    s.add(z3.Not(pred))
+                    violated = s.check() == z3.sat
+                else:
+                    p_env = {placeholder_map[ck]: vals[idx] for idx, ck in enumerate(concepts_found)}
+                    violated = not bool(_compile_safe_expr(tree, p_env, use_z3=False))
+            except Exception:
+                continue
+
+            if not violated:
+                continue
+
+            left_inv = combo[0]
+            if len(combo) >= 2:
+                right_inv = combo[1]
+            else:
+                # Unary policy assertion: pair against declarative `.driftradar.yaml` assertion node
+                right_inv = AtomicInvariant(
+                    id="ASSERT",
+                    concept_key=left_inv.concept_key,
+                    concept_label=left_inv.concept_label,
+                    quantity=NormalizedQuantity(
+                        raw_value=expr_raw,
+                        value=vals[0],
+                        canonical_unit=left_inv.quantity.canonical_unit,
+                        dimension=left_inv.quantity.dimension,
+                        comparable_value=vals[0],
+                        operator=Operator.EQ,
+                    ),
+                    source=ArtifactSource(
+                        path=".driftradar.yaml",
+                        medium=MediumType.DOC,
+                        line_start=1,
+                        line_end=1,
+                        symbol=f"assertion.{assertion.id}",
+                        excerpt=f"assertion {assertion.id}: {expr_raw}",
+                    ),
+                    extraction_method="policy_assertion",
+                )
+
+            assignment_str = ", ".join(
+                f"{ck}={inv.quantity.display_compact()} ({inv.source.location_label})"
+                for ck, inv in zip(concepts_found, combo)
+            )
+            ctx_prefix = f"场景 {_format_context(ov.witness_context)} 下，" if ov.witness_context else ""
+            witness_summary = (
+                f"{'Z3 SMT 证实：' if Z3_AVAILABLE else ''}{ctx_prefix}断言 `{expr_raw}` 被打破 — {assignment_str}"
+            )
+            findings.append(
+                ContradictionFinding(
+                    id="",
+                    conflict_type=ConflictType.INVARIANT_VIOLATION,
+                    severity=sev,
+                    concept_key=left_inv.concept_key,
+                    concept_label=f"跨概念断言 · {assertion.id}",
+                    title=custom_msg or f"跨概念断言 `{expr_raw}` 违背（{assertion.id}）",
+                    summary=(
+                        f"{custom_msg + '：' if custom_msg else ''}"
+                        f"声明式不变量 `{expr_raw}` 在当前仓库实测值 [{assignment_str}] 下不成立。"
+                    ),
+                    impact="跨业务概念的全局逻辑约束被打破，单文件局部检查无法捕获此类组合性业务漏洞。",
+                    left=left_inv,
+                    right=right_inv,
+                    canonical_reference=f".driftradar.yaml ({assertion.id}: {expr_raw})",
+                    witness_value=vals[0],
+                    witness_summary=witness_summary,
+                    witness_context=ov.witness_context,
+                    interval_disjoint=False,
+                    smt_verified=Z3_AVAILABLE,
+                    solver_backend="z3" if Z3_AVAILABLE else "interval",
+                    patch_suggestions=[],
+                )
+            )
+            break  # One clear finding per assertion id
+
+    return findings

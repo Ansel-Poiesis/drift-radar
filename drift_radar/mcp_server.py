@@ -15,7 +15,7 @@ from drift_radar.models import Severity, SEVERITY_RANK
 from drift_radar.patcher import build_combined_unified_diff
 
 SERVER_NAME = "drift-radar"
-SERVER_VERSION = "2.0.0"
+SERVER_VERSION = "2.2.0"
 PROTOCOL_VERSION = "2024-11-05"
 
 TOOLS: list[dict[str, Any]] = [
@@ -229,8 +229,10 @@ class DriftRadarMCPServer:
             ]
             return {
                 "project_root": report.project_root,
+                "engine_version": report.engine_version,
                 "stats": report.stats,
                 "deadlocks": report.deadlocks,
+                "warnings": report.warnings,
                 "returned_findings": len(filtered[:max_findings]),
                 "truncated": len(filtered) > max_findings,
                 "findings": [_compact_finding(f) for f in filtered[:max_findings]],

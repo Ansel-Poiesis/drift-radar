@@ -1,0 +1,7 @@
+- id: drift-radar
+  name: DriftRadar Cross-Medium Invariant Check
+  description: Compile business rules across Code, Config, SQL, OpenAPI, Docs, Prompts, and Tables; block contradictory staged changes.
+  entry: drift-radar scan . --staged --fail-on high --quiet
+  language: python
+  pass_filenames: false
+  always_run: true

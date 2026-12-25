@@ -18,6 +18,7 @@ def build_invariants_manifest(
 ) -> dict[str, Any]:
     """Build a canonical `invariants.v1` JSON manifest consumable by PR-Autopsy & ChaosLLM."""
     reg = registry or ConceptRegistry.for_project(Path(report.project_root))
+    policy_cfg = ConceptRegistry.load_project_policy(Path(report.project_root))
 
     by_concept: dict[tuple[str, str], list[AtomicInvariant]] = defaultdict(list)
     for inv in report.invariants:
@@ -41,7 +42,7 @@ def build_invariants_manifest(
     for (concept_key, scope), group in sorted(by_concept.items()):
         # Choose authoritative baseline using the same rule as DriftCompiler
         ranked = sorted(group, key=lambda x: x.source.path)
-        ranked.sort(key=_authority_sort_key, reverse=True)
+        ranked.sort(key=lambda x: _authority_sort_key(x, policy_cfg.authority), reverse=True)
         anchor = ranked[0]
         spec = reg.get(concept_key)
 

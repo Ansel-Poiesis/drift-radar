@@ -35,6 +35,7 @@ CONFLICT_LABELS: dict[ConflictType, str] = {
     ConflictType.POLARITY_CONFLICT: "极性/方向冲突",
     ConflictType.UNIT_BASIS_CONFLICT: "单位/口径冲突",
     ConflictType.VERSION_DRIFT: "版本过期冲突",
+    ConflictType.INVARIANT_VIOLATION: "跨概念/层级不变量违背",
 }
 
 MEDIUM_LABELS: dict[MediumType, str] = {

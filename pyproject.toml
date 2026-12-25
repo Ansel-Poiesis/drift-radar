@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "drift-radar"
-version = "2.1.0"
+version = "2.2.0"
 description = "Cross-medium enterprise business invariant & self-contradiction compiler powered by Tree-sitter AST and Z3 SMT"
 readme = "README.md"
 license = "MIT"

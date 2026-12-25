@@ -34,6 +34,29 @@ def list_git_changed_files(repo_root: Path, diff_spec: str) -> set[str]:
     return changed
 
 
+def list_git_staged_files(repo_root: Path) -> set[str]:
+    """Return normalized POSIX relative paths currently staged in the Git index (`--cached`)."""
+    proc = subprocess.run(
+        ["git", "diff", "--cached", "--name-only", "--diff-filter=ACMRT"],
+        cwd=str(repo_root),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+    )
+    if proc.returncode != 0:
+        detail = proc.stderr.strip() or proc.stdout.strip()
+        raise RuntimeError(f"git diff --cached 失败: {detail}")
+
+    staged: set[str] = set()
+    for line in proc.stdout.splitlines():
+        cleaned = line.strip().replace("\\", "/")
+        if cleaned:
+            staged.add(cleaned)
+    return staged
+
+
 def filter_report_by_changed_files(report: ScanReport, changed_files: set[str]) -> ScanReport:
     """Keep findings where at least one side touches a file modified in the PR diff."""
     norm_changed = {p.lstrip("./").replace("\\", "/") for p in changed_files}
@@ -60,6 +83,7 @@ def filter_report_by_changed_files(report: ScanReport, changed_files: set[str]) 
     stats["polarity_conflict"] = sum(1 for f in kept if f.conflict_type == ConflictType.POLARITY_CONFLICT)
     stats["unit_basis_conflict"] = sum(1 for f in kept if f.conflict_type == ConflictType.UNIT_BASIS_CONFLICT)
     stats["version_drift"] = sum(1 for f in kept if f.conflict_type == ConflictType.VERSION_DRIFT)
+    stats["invariant_violation"] = sum(1 for f in kept if f.conflict_type == ConflictType.INVARIANT_VIOLATION)
     stats["smt_verified"] = sum(1 for f in kept if f.smt_verified)
     stats["diff_filtered_files"] = len(norm_changed)
 

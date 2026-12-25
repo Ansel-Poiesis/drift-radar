@@ -71,4 +71,5 @@ jobs:
           test -f .driftradar-demo/demo_report.sarif
           test -f .driftradar-demo/demo_alignment.diff
           drift-radar benchmark
+          drift-radar doctor . --json
           ! drift-radar serve 2>&1 | grep -q "Traceback"

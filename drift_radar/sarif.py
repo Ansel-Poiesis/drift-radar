@@ -47,6 +47,15 @@ RULE_DEFINITIONS: dict[ConflictType, dict[str, Any]] = {
         },
         "defaultConfiguration": {"level": "warning"},
     },
+    ConflictType.INVARIANT_VIOLATION: {
+        "id": "DRIFT005",
+        "name": "CrossConceptOrTierInvariantViolation",
+        "shortDescription": {"text": "跨概念业务不变量或客户层级单调性违背"},
+        "fullDescription": {
+            "text": "Z3 SMT 证实跨概念关系断言（如自动审批上限 <= 单笔限额）或客户层级权益单调性（高付费层级反而不如普通层级）被打破。"
+        },
+        "defaultConfiguration": {"level": "error"},
+    },
 }
 
 

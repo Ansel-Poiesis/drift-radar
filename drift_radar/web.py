@@ -16,13 +16,15 @@ from pathlib import Path
 from typing import Any, Optional
 
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
-from fastapi.responses import HTMLResponse
+from fastapi.responses import HTMLResponse, Response
 from pydantic import BaseModel, Field
 
 from drift_radar.engine import DriftCompiler
 from drift_radar.history import default_history_db, get_drift_trend, record_scan_run
 from drift_radar.models import AtomicInvariant, ConditionPredicate, Operator, ScanReport
 from drift_radar.patcher import apply_report_patches, build_combined_unified_diff
+from drift_radar.reporter import render_html_report
+from drift_radar.sarif import build_sarif_report
 from drift_radar.smt_solver import Z3_AVAILABLE, check_conditions_overlap
 from drift_radar.solver import quantity_to_interval
 from drift_radar.suppressions import (
@@ -201,7 +203,7 @@ def _capabilities() -> dict[str, bool]:
 
 def create_app(default_target: Optional[Path] = None) -> FastAPI:
     """Create the FastAPI interactive DriftRadar workbench application."""
-    app = FastAPI(title="DriftRadar Workbench", version="2.1.0")
+    app = FastAPI(title="DriftRadar Workbench", version="2.2.0")
     repo_demo = Path(__file__).resolve().parent.parent / "examples" / "acme_refund_case"
     pkg_demo = Path(__file__).resolve().parent / "demo_data" / "acme_refund_case"
     demo_fallback = repo_demo if repo_demo.is_dir() else pkg_demo
@@ -242,7 +244,7 @@ def create_app(default_target: Optional[Path] = None) -> FastAPI:
     def health() -> dict[str, Any]:
         return {
             "status": "ok",
-            "version": "2.1.0",
+            "version": "2.2.0",
             "default_target": str(initial_target),
             "capabilities": _capabilities(),
         }
@@ -370,6 +372,36 @@ def create_app(default_target: Optional[Path] = None) -> FastAPI:
         target_path = Path(target).expanduser().resolve()
         root_dir = target_path if target_path.is_dir() else target_path.parent
         return get_drift_trend(default_history_db(root_dir))
+
+    @app.get("/api/export")
+    def api_export(format: str = "html") -> Response:
+        import json as _json
+
+        report: Optional[ScanReport] = state.get("last_report")
+        if report is None:
+            raise HTTPException(status_code=400, detail="请先运行一次扫描后再导出报告")
+        fmt = format.strip().lower()
+        if fmt == "html":
+            return Response(
+                content=render_html_report(report),
+                media_type="text/html; charset=utf-8",
+                headers={"Content-Disposition": 'attachment; filename="driftradar-report.html"'},
+            )
+        if fmt == "sarif":
+            sarif_json = _json.dumps(build_sarif_report(report), ensure_ascii=False, indent=2) + "\n"
+            return Response(
+                content=sarif_json,
+                media_type="application/sarif+json; charset=utf-8",
+                headers={"Content-Disposition": 'attachment; filename="driftradar-report.sarif"'},
+            )
+        if fmt == "json":
+            raw_json = _json.dumps(report.model_dump(mode="json"), ensure_ascii=False, indent=2) + "\n"
+            return Response(
+                content=raw_json,
+                media_type="application/json; charset=utf-8",
+                headers={"Content-Disposition": 'attachment; filename="driftradar-report.json"'},
+            )
+        raise HTTPException(status_code=400, detail=f"不支持的导出格式: {format}（支持 html | sarif | json）")
 
     return app
 
