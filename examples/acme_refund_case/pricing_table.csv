@@ -1,0 +1,7 @@
+scope,metric,rule_operator,value,unit,basis,effective_date,notes
+global,policy_version,==,2.4,version,,2026-04-01,财务运营2026Q2现行参数基线
+global,refund_window,<=,14,天,calendar,2026-04-01,后台计费系统自然日退款窗口配置
+global,auto_approve_limit,<=,2000,元,,2026-04-01,单笔2000元及以下免CFO复核
+global,cancellation_fee_rate,==,8%,百分比,tax_inclusive,2026-04-01,2026Q2财务新定提前解约含税违约金费率
+global,custom_deployment_refundable,forbid,false,boolean,,2026-04-01,私有化定制部署不可退
+global,renewal_notice_days,>=,15,天,before,2026-04-01,年度订阅到期前提前15天通知取消

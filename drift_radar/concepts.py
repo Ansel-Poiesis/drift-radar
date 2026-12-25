@@ -1,0 +1,341 @@
+"""Extensible business concept registry mapping heterogeneous identifiers and clauses to canonical IR keys."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Optional
+
+import yaml
+
+from drift_radar.models import Operator
+
+
+@dataclass(frozen=True)
+class ConceptSpec:
+    """Definition of a canonical enterprise business invariant concept."""
+
+    key: str
+    label: str
+    dimension: str  # duration | currency | rate | boolean | version
+    default_operator: Operator = Operator.EQ
+    code_aliases: tuple[str, ...] = field(default_factory=tuple)
+    text_keywords: tuple[str, ...] = field(default_factory=tuple)
+    yaml_keys: tuple[str, ...] = field(default_factory=tuple)
+    csv_keys: tuple[str, ...] = field(default_factory=tuple)
+    business_impact: str = "跨介质业务规则不一致，可能导致计费偏差、客诉或合规风险。"
+
+
+DEFAULT_CONCEPTS: tuple[ConceptSpec, ...] = (
+    ConceptSpec(
+        key="refund.window_days",
+        label="全额退款申请窗口期",
+        dimension="duration",
+        default_operator=Operator.LTE,
+        code_aliases=(
+            "max_refund_window_days",
+            "refund_window_days",
+            "refund_days",
+            "days_since_purchase",
+            "refund_period_days",
+            "full_refund_days",
+        ),
+        text_keywords=(
+            "退款窗口",
+            "全额退款",
+            "无理由退款",
+            "申请退款",
+            "退款期",
+            "退费窗口",
+            "refund window",
+            "full refund",
+        ),
+        yaml_keys=(
+            "refund_days",
+            "refund_window_days",
+            "max_refund_days",
+            "days_since_purchase",
+        ),
+        csv_keys=(
+            "refund_window",
+            "refund_window_days",
+            "full_refund_window",
+            "退款窗口期",
+        ),
+        business_impact="客服/Agent 承诺的退款期限与代码拦截或财务制度不一致，极易引发超期客诉或误拒正常退款。",
+    ),
+    ConceptSpec(
+        key="refund.auto_approve_limit",
+        label="客服自动退款审批上限",
+        dimension="currency",
+        default_operator=Operator.LTE,
+        code_aliases=(
+            "auto_approve_refund_limit_cny",
+            "auto_approve_refund_limit",
+            "auto_refund_limit",
+            "max_auto_refund_amount",
+            "amount_cny",
+            "refund_amount_cny",
+        ),
+        text_keywords=(
+            "自动审批",
+            "自主审批",
+            "自动打款",
+            "免审退款",
+            "单笔退款金额",
+            "自动退款",
+            "auto approve",
+            "auto-approve",
+        ),
+        yaml_keys=(
+            "amount_cny",
+            "auto_approve_limit",
+            "max_auto_refund_cny",
+            "refund_amount_cny",
+        ),
+        csv_keys=(
+            "auto_approve_limit",
+            "auto_refund_limit",
+            "auto_approve_refund_limit",
+            "自动审批上限",
+        ),
+        business_impact="高额退款绕过财务总监复核闸门直接自动出款，存在重大资金风控与内控审计缺陷。",
+    ),
+    ConceptSpec(
+        key="refund.cancellation_fee_rate",
+        label="提前解约违约金费率",
+        dimension="rate",
+        default_operator=Operator.EQ,
+        code_aliases=(
+            "cancellation_fee_rate",
+            "early_termination_fee_rate",
+            "cancel_fee_rate",
+            "refund_fee_rate",
+        ),
+        text_keywords=(
+            "违约金",
+            "解约费",
+            "提前解约",
+            "退款手续费",
+            "cancellation fee",
+            "termination fee",
+        ),
+        yaml_keys=(
+            "cancellation_fee_rate",
+            "cancel_fee_rate",
+            "termination_fee_rate",
+        ),
+        csv_keys=(
+            "cancellation_fee_rate",
+            "early_termination_fee",
+            "违约金费率",
+        ),
+        business_impact="违约金比率或含税/不含税口径漂移会导致账单实收与合同约定出现系统性税差和金额纠纷。",
+    ),
+    ConceptSpec(
+        key="refund.custom_deployment_eligible",
+        label="私有化定制部署退款资格",
+        dimension="boolean",
+        default_operator=Operator.FORBID,
+        code_aliases=(
+            "allow_custom_deployment_refund",
+            "custom_deployment_refundable",
+            "enable_custom_refund",
+        ),
+        text_keywords=(
+            "定制部署",
+            "私有化定制",
+            "私有化部署",
+            "custom_deployment",
+            "custom deployment",
+        ),
+        yaml_keys=(
+            "allow_custom_deployment_refund",
+            "custom_deployment_refundable",
+        ),
+        csv_keys=(
+            "custom_deployment_refundable",
+            "custom_deployment_eligible",
+            "定制部署退款",
+        ),
+        business_impact="代码或 Agent 允许不可退的定制交付订单走退款流程，造成直接交付沉没成本损失与合同违约。",
+    ),
+    ConceptSpec(
+        key="subscription.renewal_notice_days",
+        label="年度订阅取消续费通知期",
+        dimension="duration",
+        default_operator=Operator.GTE,
+        code_aliases=(
+            "renewal_cancel_notice_days",
+            "renewal_notice_days",
+            "cancel_notice_days",
+            "notice_days",
+        ),
+        text_keywords=(
+            "取消续费",
+            "续费取消",
+            "自动续费",
+            "年度续费",
+            "续费通知",
+            "renewal notice",
+            "cancel renewal",
+        ),
+        yaml_keys=(
+            "renewal_notice_days",
+            "renewal_cancel_notice_days",
+            "notice_days",
+        ),
+        csv_keys=(
+            "renewal_notice_days",
+            "renewal_cancel_notice",
+            "取消续费通知期",
+        ),
+        business_impact="提前通知期阈值或前后时间方向相反，导致续费扣款争议与自动扣费合规风险。",
+    ),
+    ConceptSpec(
+        key="sla.uptime_target",
+        label="服务可用性 SLA 目标",
+        dimension="rate",
+        default_operator=Operator.GTE,
+        code_aliases=(
+            "sla_uptime_target",
+            "min_sla_uptime",
+            "uptime_sla",
+        ),
+        text_keywords=(
+            "可用性",
+            "SLA",
+            "uptime",
+            "服务可用率",
+        ),
+        yaml_keys=("sla_uptime_target", "uptime_sla"),
+        csv_keys=("sla_uptime_target", "sla_uptime", "可用性目标"),
+        business_impact="SLA 承诺与监控赔付阈值不一致，将触发非预期服务费抵扣或违约索赔。",
+    ),
+    ConceptSpec(
+        key="policy.version",
+        label="业务策略基线版本",
+        dimension="version",
+        default_operator=Operator.EQ,
+        code_aliases=(
+            "policy_version",
+            "rules_version",
+            "billing_policy_version",
+        ),
+        text_keywords=(
+            "策略版本",
+            "制度版本",
+            "版本",
+            "policy_version",
+            "policy version",
+        ),
+        yaml_keys=("policy_version", "rules_version"),
+        csv_keys=("policy_version", "rules_version", "策略版本"),
+        business_impact="下游代码或 Agent Prompt 仍绑定过期制度版本，表明存在未同步的规则漂移风险。",
+    ),
+)
+
+
+class ConceptRegistry:
+    """Registry supporting built-in concepts plus optional project `.driftradar.yaml` extensions."""
+
+    def __init__(self, concepts: Optional[list[ConceptSpec]] = None) -> None:
+        self._by_key: dict[str, ConceptSpec] = {}
+        for spec in concepts or list(DEFAULT_CONCEPTS):
+            self._by_key[spec.key] = spec
+
+    @classmethod
+    def for_project(cls, project_root: Path) -> "ConceptRegistry":
+        registry = cls()
+        config_path = project_root / ".driftradar.yaml"
+        if config_path.is_file():
+            data = yaml.safe_load(config_path.read_text(encoding="utf-8")) or {}
+            for item in data.get("concepts", []):
+                if not isinstance(item, dict) or "key" not in item:
+                    continue
+                op_raw = str(item.get("default_operator", "=="))
+                op = Operator(op_raw) if op_raw in {o.value for o in Operator} else Operator.EQ
+                spec = ConceptSpec(
+                    key=str(item["key"]),
+                    label=str(item.get("label", item["key"])),
+                    dimension=str(item.get("dimension", "duration")),
+                    default_operator=op,
+                    code_aliases=tuple(str(x).lower() for x in item.get("code_aliases", [])),
+                    text_keywords=tuple(str(x) for x in item.get("text_keywords", [])),
+                    yaml_keys=tuple(str(x).lower() for x in item.get("yaml_keys", [])),
+                    csv_keys=tuple(str(x).lower() for x in item.get("csv_keys", [])),
+                    business_impact=str(
+                        item.get(
+                            "business_impact",
+                            "跨介质业务规则不一致，可能导致业务执行偏差。",
+                        )
+                    ),
+                )
+                registry._by_key[spec.key] = spec
+        return registry
+
+    def get(self, key: str) -> Optional[ConceptSpec]:
+        return self._by_key.get(key)
+
+    def all_specs(self) -> list[ConceptSpec]:
+        return list(self._by_key.values())
+
+    def match_code_identifier(self, name: str) -> Optional[ConceptSpec]:
+        normalized = name.strip().lower()
+        for spec in self._by_key.values():
+            if normalized in spec.code_aliases or normalized == spec.key.replace(".", "_"):
+                return spec
+        return None
+
+    def match_yaml_key(self, key: str) -> Optional[ConceptSpec]:
+        normalized = key.strip().lower()
+        for spec in self._by_key.values():
+            if normalized in spec.yaml_keys or normalized in spec.code_aliases:
+                return spec
+        return None
+
+    def match_csv_metric(self, metric: str) -> Optional[ConceptSpec]:
+        normalized = metric.strip().lower()
+        for spec in self._by_key.values():
+            if (
+                normalized == spec.key.lower()
+                or normalized in spec.csv_keys
+                or normalized in spec.code_aliases
+            ):
+                return spec
+        return None
+
+    def rank_text_clauses(self, text: str, exclude_version: bool = True) -> list[ConceptSpec]:
+        """Return all matching concept specs ranked by keyword specificity (plus unit-signal bonus)."""
+        lowered = text.lower()
+        scored: list[tuple[int, ConceptSpec]] = []
+
+        has_pct = "%" in text or "百分比" in text or "percent" in lowered
+        has_currency = any(u in text for u in ("万元", "千元", "元", "¥", "￥")) or "cny" in lowered or "rmb" in lowered
+        has_duration = any(u in text for u in ("工作日", "自然日", "天", "周", "个月", "小时")) or "day" in lowered
+
+        for spec in self._by_key.values():
+            if exclude_version and spec.key == "policy.version":
+                continue
+            score = 0
+            for kw in spec.text_keywords:
+                if kw.lower() in lowered:
+                    score += max(len(kw), 2)
+            if score <= 0:
+                continue
+            # Dimension-signal boost ensures e.g. "超过无理由退款期后提前解约，收取 5% 违约金" picks rate over duration
+            if spec.dimension == "rate" and has_pct:
+                score += 6
+            elif spec.dimension == "currency" and has_currency:
+                score += 6
+            elif spec.dimension == "duration" and has_duration:
+                score += 4
+            scored.append((score, spec))
+
+        scored.sort(key=lambda item: item[0], reverse=True)
+        return [spec for _, spec in scored]
+
+    def match_text_clause(self, text: str, exclude_version: bool = True) -> Optional[ConceptSpec]:
+        """Match a natural-language clause to the highest-specificity business concept."""
+        ranked = self.rank_text_clauses(text, exclude_version=exclude_version)
+        return ranked[0] if ranked else None

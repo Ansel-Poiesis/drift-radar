@@ -1,0 +1,173 @@
+"""Deterministic interval arithmetic and counterexample witness solver for DriftRadar."""
+
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass
+from typing import Optional
+
+from drift_radar.models import NormalizedQuantity, Operator
+
+
+@dataclass(frozen=True)
+class Interval:
+    """Real-number interval representing values permitted by a numeric constraint."""
+
+    low: float  # -math.inf for unbounded below
+    low_inclusive: bool
+    high: float  # +math.inf for unbounded above
+    high_inclusive: bool
+
+    def contains(self, x: float) -> bool:
+        if x < self.low or (math.isclose(x, self.low, rel_tol=0.0, abs_tol=1e-9) and not self.low_inclusive):
+            return False
+        if x > self.high or (math.isclose(x, self.high, rel_tol=0.0, abs_tol=1e-9) and not self.high_inclusive):
+            return False
+        return True
+
+    def intersect(self, other: "Interval") -> Optional["Interval"]:
+        if self.low > other.low:
+            low, low_inc = self.low, self.low_inclusive
+        elif other.low > self.low:
+            low, low_inc = other.low, other.low_inclusive
+        else:
+            low, low_inc = self.low, self.low_inclusive and other.low_inclusive
+
+        if self.high < other.high:
+            high, high_inc = self.high, self.high_inclusive
+        elif other.high < self.high:
+            high, high_inc = other.high, other.high_inclusive
+        else:
+            high, high_inc = self.high, self.high_inclusive and other.high_inclusive
+
+        if low > high:
+            return None
+        if math.isclose(low, high, rel_tol=0.0, abs_tol=1e-9) and not (low_inc and high_inc):
+            return None
+        return Interval(low=low, low_inclusive=low_inc, high=high, high_inclusive=high_inc)
+
+
+@dataclass(frozen=True)
+class IntervalComparison:
+    """Result of comparing two numeric constraint intervals."""
+
+    disjoint: bool
+    boundary_only: bool
+    witness_value: Optional[float]
+    witness_label: Optional[str]
+    left_accepts_witness: Optional[bool]
+    right_accepts_witness: Optional[bool]
+
+
+def quantity_to_interval(qty: NormalizedQuantity) -> Optional[Interval]:
+    """Convert a normalized numeric quantity into an admissible real-number interval."""
+    val = qty.comparable_value if qty.comparable_value is not None else qty.value
+    if val is None or qty.dimension in {"boolean", "version"}:
+        return None
+
+    op = qty.operator
+    if op == Operator.LTE:
+        return Interval(low=0.0, low_inclusive=True, high=val, high_inclusive=True)
+    if op == Operator.LT:
+        return Interval(low=0.0, low_inclusive=True, high=val, high_inclusive=False)
+    if op == Operator.GTE:
+        return Interval(low=val, low_inclusive=True, high=math.inf, high_inclusive=False)
+    if op == Operator.GT:
+        return Interval(low=val, low_inclusive=False, high=math.inf, high_inclusive=False)
+    if op == Operator.EQ:
+        return Interval(low=val, low_inclusive=True, high=val, high_inclusive=True)
+    return None
+
+
+def _format_witness_value(val: float, qty: NormalizedQuantity) -> str:
+    if abs(val - round(val)) < 1e-6:
+        num = f"{int(round(val)):,}"
+    else:
+        num = f"{val:,.2f}".rstrip("0").rstrip(".")
+
+    if qty.dimension == "currency":
+        return f"{num} 元"
+    if qty.dimension == "rate":
+        return f"{num}%"
+    if qty.dimension == "duration":
+        return f"{num} 自然日"
+    return num
+
+
+def _pick_midpoint(a: float, b: float, dimension: str) -> float:
+    lo, hi = min(a, b), max(a, b)
+    mid = (lo + hi) / 2.0
+    if dimension in {"duration", "currency"} and (hi - lo) >= 2.0:
+        return float(round(mid))
+    return round(mid, 2)
+
+
+def solve_interval_conflict(
+    left: NormalizedQuantity,
+    right: NormalizedQuantity,
+) -> Optional[IntervalComparison]:
+    """Compute interval disjointness and a concrete discriminating witness value."""
+    ia = quantity_to_interval(left)
+    ib = quantity_to_interval(right)
+    if ia is None or ib is None:
+        return None
+
+    intersection = ia.intersect(ib)
+    disjoint = intersection is None
+
+    va = left.comparable_value if left.comparable_value is not None else left.value
+    vb = right.comparable_value if right.comparable_value is not None else right.value
+    if va is None or vb is None:
+        return None
+
+    # Generate candidate witness points that separate left and right
+    candidates: list[float] = []
+    if math.isclose(va, vb, rel_tol=0.0, abs_tol=1e-9):
+        # Exact boundary witness (e.g., <= 14 vs < 14 -> witness = 14)
+        candidates.append(va)
+    else:
+        candidates.append(_pick_midpoint(va, vb, left.dimension))
+        candidates.append(max(va, vb))
+        candidates.append(min(va, vb))
+        step = 1.0 if left.dimension in {"duration", "currency"} else 0.5
+        candidates.append(min(va, vb) + step)
+
+    witness: Optional[float] = None
+    left_ok: Optional[bool] = None
+    right_ok: Optional[bool] = None
+    for cand in candidates:
+        la = ia.contains(cand)
+        rb = ib.contains(cand)
+        if la != rb:
+            witness = cand
+            left_ok = la
+            right_ok = rb
+            break
+
+    if witness is None:
+        return IntervalComparison(
+            disjoint=disjoint,
+            boundary_only=False,
+            witness_value=None,
+            witness_label=None,
+            left_accepts_witness=None,
+            right_accepts_witness=None,
+        )
+
+    boundary_only = math.isclose(va, vb, rel_tol=0.0, abs_tol=1e-9)
+    val_text = _format_witness_value(witness, left)
+    l_verb = "放行" if left_ok else "拒绝"
+    r_verb = "放行" if right_ok else "拒绝"
+    if disjoint:
+        label = f"区间无交集 (UNSAT)；见证输入 {val_text}：左端{l_verb} / 右端{r_verb}"
+    else:
+        label = f"见证输入 {val_text}：左端{l_verb} / 右端{r_verb}"
+
+    return IntervalComparison(
+        disjoint=disjoint,
+        boundary_only=boundary_only,
+        witness_value=witness,
+        witness_label=label,
+        left_accepts_witness=left_ok,
+        right_accepts_witness=right_ok,
+    )
