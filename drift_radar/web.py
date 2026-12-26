@@ -66,6 +66,8 @@ class SuppressionAddRequest(BaseModel):
 class PatchApplyRequest(BaseModel):
     target: str
     dry_run: bool = True
+    reviewed_root: Optional[str] = None
+    reviewed_diff: Optional[str] = None
     open_discovery: bool = False
 
 
@@ -359,10 +361,17 @@ def create_app(default_target: Optional[Path] = None) -> FastAPI:
         if not target_path.exists():
             raise HTTPException(status_code=404, detail=f"目录不存在: {req.target}")
         root_dir = target_path if target_path.is_dir() else target_path.parent
-        report = DriftCompiler(open_discovery=req.open_discovery).scan(root_dir)
+        # The workbench sends the exact preview. Legacy API callers can still run a fresh dry run.
+        if req.reviewed_root is not None or req.reviewed_diff is not None:
+            if not req.reviewed_root or Path(req.reviewed_root).resolve() != root_dir:
+                raise HTTPException(status_code=409, detail="目标目录已更换，请重新扫描并核对补丁。")
+        report = DriftCompiler(open_discovery=req.open_discovery).scan(target_path)
+        if req.reviewed_root is not None:
+            if req.reviewed_diff != build_combined_unified_diff(report, root_dir=root_dir):
+                raise HTTPException(status_code=409, detail="补丁与预览不一致，请重新扫描并核对差异。")
         res = apply_report_patches(report, root_dir=root_dir, dry_run=req.dry_run)
         if not req.dry_run:
-            report = DriftCompiler(open_discovery=req.open_discovery).scan(root_dir)
+            report = DriftCompiler(open_discovery=req.open_discovery).scan(target_path)
             record_scan_run(report)
             state["last_report"] = report
         bundle = _serialize_scan_bundle(report, root_dir, is_ephemeral=False)

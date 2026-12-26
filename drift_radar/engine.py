@@ -7,6 +7,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional
 
+from drift_radar import __version__
 from drift_radar.cache import (
     EXTRA_IGNORED_DIRS,
     IncrementalIRCache,
@@ -236,7 +237,8 @@ class DriftCompiler:
 
         ir_cache: Optional[IncrementalIRCache] = None
         if self.use_cache and self.discoverer is None and target_path.is_dir():
-            ctx_fp = compute_context_fingerprint(root_dir, symbol_table.fingerprint(), "2.3.0")
+            # Invalidate old extracted operators and cohorts without changing the SQLite schema.
+            ctx_fp = compute_context_fingerprint(root_dir, symbol_table.fingerprint(), f"{__version__}:ir2")
             ir_cache = IncrementalIRCache(default_cache_db(root_dir), ctx_fp)
 
         binary_exts = {".pdf", ".docx", ".xlsx", ".xlsm"}
@@ -393,14 +395,17 @@ class DriftCompiler:
         policy = policy_cfg or ProjectPolicyConfig()
         auth_key = lambda inv: _authority_sort_key(inv, policy.authority)
         by_concept: dict[tuple[str, str], list[AtomicInvariant]] = defaultdict(list)
+        by_scope: dict[str, list[AtomicInvariant]] = defaultdict(list)
         for inv in invariants:
             by_concept[(inv.concept_key, inv.scope)].append(inv)
+            by_scope[inv.scope].append(inv)
 
         raw_findings: list[ContradictionFinding] = []
         deadlocks: list[dict[str, Any]] = []
-        seen_pairs: set[tuple[str, str, str]] = set()
 
         for (concept_key, _scope), group in sorted(by_concept.items()):
+            # The same files may disagree independently for several regional scopes.
+            seen_pairs: set[tuple[str, str, str]] = set()
             # Step 1: Collapse intra-file assertions per (file_path, condition_signature)
             by_file_cond: dict[tuple[str, tuple[tuple[str, str, str], ...]], list[AtomicInvariant]] = defaultdict(list)
             for inv in group:
@@ -551,13 +556,14 @@ class DriftCompiler:
                                 seen_pairs.add(pair_key)
                                 raw_findings.append(finding)
 
-        # Step 4: Z3 customer-tier monotonicity / privilege-inversion check & cross-concept assertions
-        if policy.check_tier_monotonicity:
-            raw_findings.extend(detect_tier_inversions(invariants, registry, authority_key_fn=auth_key))
-        if policy.assertions:
-            raw_findings.extend(
-                evaluate_cross_concept_assertions(invariants, policy.assertions, authority_key_fn=auth_key)
-            )
+        # Step 4: Tier and assertion checks must use the same scope boundary as direct pairs.
+        for scoped_rules in by_scope.values():
+            if policy.check_tier_monotonicity:
+                raw_findings.extend(detect_tier_inversions(scoped_rules, registry, authority_key_fn=auth_key))
+            if policy.assertions:
+                raw_findings.extend(
+                    evaluate_cross_concept_assertions(scoped_rules, policy.assertions, authority_key_fn=auth_key)
+                )
 
         raw_findings.sort(
             key=lambda f: (
@@ -676,6 +682,8 @@ class DriftCompiler:
         else:
             va = qa.comparable_value if qa.comparable_value is not None else qa.value
             vb = qb.comparable_value if qb.comparable_value is not None else qb.value
+            # Durations use days internally. 1e-6 day would hide up to 86.4 ms.
+            tolerance = 1e-9 if qa.dimension == "duration" else 1e-6
 
             if qa.operator == Operator.BETWEEN or qb.operator == Operator.BETWEEN:
                 va_hi = qa.comparable_upper if qa.comparable_upper is not None else qa.upper_value
@@ -687,8 +695,8 @@ class DriftCompiler:
                     and vb is not None
                     and va_hi is not None
                     and vb_hi is not None
-                    and abs(va - vb) <= 1e-6
-                    and abs(va_hi - vb_hi) <= 1e-6
+                    and abs(va - vb) <= tolerance
+                    and abs(va_hi - vb_hi) <= tolerance
                 )
                 if not same_range:
                     conflict_type = ConflictType.VALUE_CONFLICT
@@ -708,7 +716,7 @@ class DriftCompiler:
                     f"{left.source.path} 设定为「{qa.display_compact()}」，"
                     f"而 {right.source.path} 设定为「{qb.display_compact()}」，上下界条件方向不一致。"
                 )
-            elif va is not None and vb is not None and abs(va - vb) > 1e-6:
+            elif va is not None and vb is not None and abs(va - vb) > tolerance:
                 conflict_type = ConflictType.VALUE_CONFLICT
                 ratio = max(va, vb) / max(min(va, vb), 1e-9) if min(va, vb) > 0 else 2.0
                 is_runtime_pair = {left.source.medium, right.source.medium} == {

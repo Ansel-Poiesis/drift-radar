@@ -34,7 +34,15 @@ Most production incidents after shipping software or AI agents are **not model h
 | **AI Agent Prompt** (`support_agent_prompt.yaml`) | Promises `30 days` full refund & custom deploy refund | Agent promises what billing rejects |
 | **Finance Matrix** (`pricing_table.csv` / `.xlsx` / Markdown table) | `8% tax-inclusive` fee or VIP tier strictly worse than Standard | Invoice disputes & tier inversions |
 
-Unit tests stay green. Type checkers stay green. Linters stay silent. **DriftRadar compiles all 13 enterprise media into one formal IR, proves every contradiction with Z3 SMT counterexamples, and emits `git apply`-ready patches in milliseconds — 100% locally and offline.**
+DriftRadar extracts comparable rules from policies, code, prompts and tables. The default scan runs locally. Z3 checks supported comparisons when installed. Optional LLM discovery proposes candidate concepts.
+
+### Review a pair
+
+Run `python -m drift_radar demo`. Open `.runtime/demo_report.html` in a checkout or `.driftradar-demo/demo_report.html` when using the installed package. The Acme fixture has 31 conflicting pairs across six concepts. The refund window alone accounts for 13 pairs. One rule can participate in several comparisons.
+
+For `DRF-001`, try 3,000, 4,000 and 5,001 CNY. The probe evaluates two comparable thresholds. Review the policy reference separately. Conditional rules and mixed calendars need source review. Filters affect the view only. Both exports cover the full scan.
+
+Preview candidate changes on a copy using `scan <directory> --apply --dry-run`. Check permissions, effective dates, tax bases and runtime behavior. Rescan older reports that lack source fingerprints. The workbench checks the reviewed directory and diff before writing. Each file is replaced separately. Benchmark results describe the fixed scenarios only. Expected cases match distinct findings using sources, concept, type and applicable cohort.
 
 ---
 
@@ -46,7 +54,7 @@ Unit tests stay green. Type checkers stay green. Linters stay silent. **DriftRad
 | Exact math, currency (`USD/CNY/EUR`), units (`min/sec/biz-day`) | No | Manual Rego rules | Hallucinates arithmetic | **Deterministic normalizer + Z3 SMT** |
 | Multi-dimensional cohort disambiguation (VIP vs Standard) | No | Manual | High false positives | **Z3 `UNSAT` cohort prover (0 FP)** |
 | Cross-concept assertions & tier inversion (`VIP < Standard`) | No | Partial | Unreliable | **Z3 Real arithmetic (`DRIFT005`)** |
-| Actionable multi-file alignment patches (`git apply`) | Single-file autofix | Verdict only | Fragile rewrites | **Canonical-anchored atomic diffs** |
+| Actionable multi-file alignment patches (`git apply`) | Single-file autofix | Verdict only | Fragile rewrites | **Per-file replacements with source checks** |
 | Runs 100% offline with zero data egress | Yes | Yes | No (API cost & privacy risk) | **Yes (189 KB core wheel, 0 telemetry)** |
 
 ---
@@ -93,14 +101,10 @@ DRF-001 [CRITICAL] refund.auto_approve_limit — 数值阈值冲突 (<= 3,000 �
 ```diff
 --- a/billing_service.py
 +++ b/billing_service.py
-@@ -11,8 +11,8 @@
- POLICY_VERSION = "v2.1"
+@@ -13,2 +13,2 @@
+ MAX_REFUND_WINDOW_DAYS = 14
 -AUTO_APPROVE_REFUND_LIMIT_CNY = 5000
 +AUTO_APPROVE_REFUND_LIMIT_CNY = 2000
--CANCELLATION_FEE_TAX_INCLUSIVE = False
-+CANCELLATION_FEE_TAX_INCLUSIVE = True
--ALLOW_CUSTOM_DEPLOYMENT_REFUND = True
-+ALLOW_CUSTOM_DEPLOYMENT_REFUND = False
 ```
 
 </details>
@@ -116,7 +120,7 @@ DRF-001 [CRITICAL] refund.auto_approve_limit — 数值阈值冲突 (<= 3,000 �
   - Normalizes `CNY / USD / EUR / GBP / HKD / JPY` and flags cross-currency mismatches (`USD vs CNY`) as `CRITICAL`.
   - Normalizes `years / months / weeks / calendar days / business days / hours / minutes / seconds / ms` (`30 minutes == 1800 seconds` → `0` false positives) and closed interval ranges (`7~14 business days`, `between $500 and $2,000`, `5%~10%`).
 - **Multi-Dimensional Z3 SMT Prover, Cross-Concept Assertions & Tier Inversion**
-  - Eliminates false positives on disjoint cohorts (`VIP` vs `Standard` → `UNSAT`), synthesizes multi-dimensional witnesses, and extracts minimal Z3 `unsat_core` deadlocks.
+  - Checks for disjoint cohorts (`VIP` vs `Standard` → `UNSAT`), synthesizes multi-dimensional witnesses, and extracts minimal Z3 `unsat_core` deadlocks.
   - Supports declarative `.driftradar.yaml` **SSOT `authority.paths`**, **cross-concept Z3 `assertions:`** (`DRIFT005`), and automatic **customer-tier monotonicity inversion** detection.
 - **Scale, Attribution, Pre-Commit & Local Workbench**
   - Honors `.gitignore` with in-place directory pruning, optional WAL SQLite **incremental file-hash IR cache (`--cache`)**, and PEP 562 lazy CLI startup (`117 ms`).

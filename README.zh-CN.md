@@ -34,7 +34,15 @@
 | **客服 AI Agent Prompt**（`support_agent_prompt.yaml`） | 承诺客户 `30 天全额退款`、允许定制单退款 | AI 满口答应，后端直接拒绝引发客诉 |
 | **财务报价表与分层矩阵**（`.csv` / `.xlsx` / Markdown 表格） | `8% 含税` 违约金，或 VIP 权益反而不如普通客户 | 账单对不上合同、会员层级倒挂 |
 
-单元测试全绿、类型检查全绿、Linter 零告警。**DriftRadar 把 13 类异构介质统一编译为形式化中间表示（IR），用 Z3 SMT 毫秒级给出可复现反例见证与可直接 `git apply` 的对齐补丁——100% 本地离线运行，零数据外发。**
+DriftRadar 将制度、代码、提示词和表格中的规则统一为结构化表示。默认离线比较，在可形式化的条件下用 Z3 验证分歧。可选的大模型发现只提供候选概念。
+
+### 如何复核一对冲突
+
+运行 `python -m drift_radar demo`，在源码目录打开 `.runtime/demo_report.html`。已安装的命令会将内置演练报告写入当前目录下的 `.driftradar-demo`。离线页先按业务概念分组，再按编号核对两侧来源。Acme 样例的 31 对冲突涉及 6 个概念，其中退款窗口期占 13 对。同一条规则可以出现在多对结果中。
+
+选择 `DRF-001`，试算 3,000、4,000 和 5,001 元。试算仅比较该对同口径阈值，制度参考值另列。含适用条件或工作日换算的案例须复核原文。筛选只影响阅读，导出保留整次扫描的规则和合并补丁。
+
+补丁是候选修改。请先用 `scan <目录> --apply --dry-run` 在副本上预演。核对权限、生效日期、含税基数和实际调用路径。旧报告若缺失原文校验信息需要重扫。工作台写回时会核对预览目录和完整差异，按文件独立写入。内置基准按来源、业务概念、类别和适用条件逐项匹配，分数只代表固定样例。
 
 ---
 
@@ -44,9 +52,9 @@
 | --- | :---: | :---: | :---: | :---: |
 | 跨介质统一检查（代码 + 制度 + 表格 + Prompt + 配置） | 仅代码 | 仅结构化 JSON/YAML | 仅非结构化文本 | **13 类异构介质统一 IR** |
 | 精确数值、多币种（USD/CNY/EUR）与细粒度单位换算 | 无 | 需手写 Rego | 算术与换算易幻觉 | **确定性归一化 + Z3 SMT** |
-| 多维人群条件去误报（VIP vs 普通客户） | 无 | 手工编码 | 误报率高 | **Z3 `UNSAT` 自动零误报** |
+| 多维人群条件去误报（VIP vs 普通客户） | 无 | 手工编码 | 误报率高 | **Z3 检查适用条件是否互斥** |
 | 跨概念关系断言与层级倒挂检测（`VIP < 普通`） | 无 | 部分支持 | 不可靠 | **Z3 实数求解（`DRIFT005`）** |
-| 权威锚点锁定的一键 `git apply` 补丁 | 仅单文件 | 仅裁决 | 改写脆弱 | **跨文件聚合原子补丁** |
+| 权威锚点锁定的一键 `git apply` 补丁 | 仅单文件 | 仅裁决 | 改写脆弱 | **逐文件核验与写回** |
 | 100% 本地离线、零 API 费用与隐私外泄 | 是 | 是 | 否 | **是（核心包仅 189 KB）** |
 
 ---
@@ -93,14 +101,10 @@ DRF-001 [CRITICAL] refund.auto_approve_limit — 客服自动退款审批上限�
 ```diff
 --- a/billing_service.py
 +++ b/billing_service.py
-@@ -11,8 +11,8 @@
- POLICY_VERSION = "v2.1"
+@@ -13,2 +13,2 @@
+ MAX_REFUND_WINDOW_DAYS = 14
 -AUTO_APPROVE_REFUND_LIMIT_CNY = 5000
 +AUTO_APPROVE_REFUND_LIMIT_CNY = 2000
--CANCELLATION_FEE_TAX_INCLUSIVE = False
-+CANCELLATION_FEE_TAX_INCLUSIVE = True
--ALLOW_CUSTOM_DEPLOYMENT_REFUND = True
-+ALLOW_CUSTOM_DEPLOYMENT_REFUND = False
 ```
 
 </details>

@@ -218,11 +218,11 @@ class TestV23ScaleTablesAndBlame(unittest.TestCase):
             subprocess.run(["git", "config", "user.email", "alice@example.com"], cwd=repo, check=True)
             subprocess.run(["git", "config", "user.name", "Alice Legal"], cwd=repo, check=True)
             subprocess.run(["git", "add", "policy.md"], cwd=repo, check=True)
-            subprocess.run(["git", "commit", "-m", "add policy"], cwd=repo, check=True, capture_output=True)
+            subprocess.run(["git", "-c", "commit.gpgsign=false", "commit", "-m", "add policy"], cwd=repo, check=True, capture_output=True)
 
             subprocess.run(["git", "config", "user.name", "Bob Backend"], cwd=repo, check=True)
             subprocess.run(["git", "add", "service.py"], cwd=repo, check=True)
-            subprocess.run(["git", "commit", "-m", "add service"], cwd=repo, check=True, capture_output=True)
+            subprocess.run(["git", "-c", "commit.gpgsign=false", "commit", "-m", "add service"], cwd=repo, check=True, capture_output=True)
 
             report = DriftCompiler().scan(repo)
             annotated = enrich_report_with_git_blame(report, repo_root=repo)

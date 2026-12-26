@@ -117,4 +117,4 @@ where = ["."]
 include = ["drift_radar*"]
 
 [tool.setuptools.package-data]
-drift_radar = ["demo_data/**/*"]
+drift_radar = ["demo_data/**/*", "report_ui/*.css", "report_ui/*.js"]

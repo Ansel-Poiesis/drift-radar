@@ -1,7 +1,7 @@
 """Zero-build interactive HTML/CSS/JS workbench served by `drift-radar serve`.
 
 Designed to high editorial & tool-craft standards:
-  - Warm paper canvas (#f6f5f0), sharp typographic hierarchy, tabular numerals, zero CDN links
+  - Warm paper canvas (#f5f6f2), sharp typographic hierarchy, tabular numerals, zero CDN links
   - No middot separators, no left accent stripes, no nested cards, no emoji icons
   - Signature interaction: live Z3 Counterexample Sandbox comparing every medium side-by-side
 """
@@ -37,16 +37,16 @@ def render_workbench_html(*, default_target: str, capabilities: dict[str, bool])
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%2317171a'/%3E%3Ccircle cx='16' cy='16' r='9' fill='none' stroke='%23f6f5f0' stroke-width='2.2'/%3E%3Ccircle cx='16' cy='16' r='3.5' fill='%23ef4444'/%3E%3C/svg%3E">
   <style>
     :root {{
-      --bg: #f6f5f0;
+      --bg: #f5f6f2;
       --surface: #ffffff;
-      --surface-alt: #f0efe8;
-      --border: #dfded5;
-      --border-strong: #c6c4b8;
-      --ink: #17171a;
+      --surface-alt: #ecf2ef;
+      --border: #d3dfd9;
+      --border-strong: #b6c8bf;
+      --ink: #192e2d;
       --ink-2: #46464f;
-      --ink-3: #6c6c75;
-      --accent: #1d4ed8;
-      --accent-soft: #eff6ff;
+      --ink-3: #526666;
+      --accent: #096654;
+      --accent-soft: #e2f2e9;
       --crit-fg: #991b1b;
       --crit-bg: #fef2f2;
       --crit-bd: #fecaca;
@@ -57,24 +57,50 @@ def render_workbench_html(*, default_target: str, capabilities: dict[str, bool])
       --ok-bg: #f0fdf4;
       --ok-bd: #bbf7d0;
     }}
-    * {{ box-sizing: border-box; }}
+    * {{ box-sizing: border-box; min-width:0; scrollbar-width:none; }}
+    *::-webkit-scrollbar {{ display:none; }}
+    body {{ overflow-wrap:anywhere; }}
+    .shell button,.shell .search-box {{ min-height:42px; max-width:100%; }}
+    .shell button {{ white-space:nowrap; }}
+    :focus-visible {{ outline:3px solid #d77719; outline-offset:3px; }}
+    .shell .filter-bar .search-box {{ flex:1 1 225px; min-width:0; }}
+    .shell .brand {{ flex-wrap:wrap; }}
+    .shell summary {{ cursor:pointer; }}
+    @media(max-width:820px) {{
+      .shell table.data-table,.shell .data-table tbody,.shell .data-table tr {{ display:block;width:100%; }}
+      .shell .data-table thead {{ display:none; }}
+      .shell table.data-table td {{ display:grid;grid-template-columns:5rem minmax(0,1fr);gap:.5rem;
+          white-space:normal;overflow-wrap:anywhere;text-align:left;border:0;padding:.35rem .15rem; }}
+      .shell .data-table td::before {{ content:attr(data-label);font-family:"Microsoft YaHei UI",sans-serif;color:var(--ink-3); }}
+      .shell .data-table tr {{ padding:.6rem 0;border-top:1px solid var(--border); }}
+    }}
+    .shell .mono,.shell pre {{ overflow-wrap:anywhere; white-space:pre-wrap; }}
+    .shell .search-box,.shell .btn,.shell .target-input {{ border-radius:9px; }}
+    @media(max-width:700px) {{
+      body .shell {{ padding:1rem 4% 3rem; }}
+      body .shell .kpi-grid {{ grid-template-columns:1fr 1fr;gap:6px; }}
+      body .shell .kpi {{ padding:.6rem; }}
+      .shell .filter-pills .pill-btn {{ padding:0 .52rem; }}
+      .shell .target-input {{ min-width:0; }}
+      .shell .nav-tabs .tab-btn {{ padding:0 .52rem; }}
+    }}
     html, body {{
       margin: 0;
       padding: 0;
       background: var(--bg);
       color: var(--ink);
       font-family: "Segoe UI", "PingFang SC", "Microsoft YaHei UI", -apple-system, sans-serif;
-      font-size: 15px;
+      font-size: 100%;
       line-height: 1.65;
       -webkit-font-smoothing: antialiased;
     }}
     .mono {{
       font-family: "Cascadia Code", "JetBrains Mono", Consolas, ui-monospace, monospace;
-      font-size: 13.5px;
+      font-size: 1rem;
     }}
     .num {{ font-variant-numeric: tabular-nums; }}
     .shell {{
-      max-width: 1220px;
+      max-width: 1360px;
       margin: 0 auto;
       padding: 28px 28px 72px;
     }}
@@ -101,7 +127,7 @@ def render_workbench_html(*, default_target: str, capabilities: dict[str, bool])
       letter-spacing: -0.015em;
     }}
     .version-tag {{
-      font-size: 13px;
+      font-size: 1rem;
       color: var(--ink-2);
       padding: 2px 8px;
       border-radius: 999px;
@@ -114,7 +140,7 @@ def render_workbench_html(*, default_target: str, capabilities: dict[str, bool])
       gap: 6px;
     }}
     .cap-pill {{
-      font-size: 12.5px;
+      font-size: 1rem;
       padding: 2px 8px;
       border-radius: 5px;
       border: 1px solid var(--border);
@@ -146,7 +172,7 @@ def render_workbench_html(*, default_target: str, capabilities: dict[str, bool])
       border-radius: 7px;
       background: var(--surface);
       color: var(--ink);
-      font-size: 14px;
+      font-size: 1rem;
     }}
     .target-input:focus {{
       outline: 2px solid var(--accent);
@@ -161,7 +187,7 @@ def render_workbench_html(*, default_target: str, capabilities: dict[str, bool])
       border: 1px solid var(--border);
       border-radius: 7px;
       background: var(--surface);
-      font-size: 14px;
+      font-size: 1rem;
       color: var(--ink-2);
       cursor: pointer;
       white-space: nowrap;
@@ -175,7 +201,7 @@ def render_workbench_html(*, default_target: str, capabilities: dict[str, bool])
       border: 1px solid var(--border-strong);
       background: var(--surface);
       color: var(--ink);
-      font-size: 14.5px;
+      font-size: 1rem;
       font-weight: 550;
       cursor: pointer;
       white-space: nowrap;
@@ -201,7 +227,7 @@ def render_workbench_html(*, default_target: str, capabilities: dict[str, bool])
     .btn.small {{
       height: 32px;
       padding: 0 11px;
-      font-size: 13.5px;
+      font-size: 1rem;
     }}
     .drop-zone {{
       border: 1px dashed var(--border-strong);
@@ -215,7 +241,7 @@ def render_workbench_html(*, default_target: str, capabilities: dict[str, bool])
       align-items: center;
       gap: 12px;
       color: var(--ink-2);
-      font-size: 14px;
+      font-size: 1rem;
     }}
     .drop-zone.dragover {{
       border-color: var(--accent);
@@ -227,7 +253,7 @@ def render_workbench_html(*, default_target: str, capabilities: dict[str, bool])
       padding: 10px 14px;
       border-radius: 7px;
       margin-bottom: 16px;
-      font-size: 14px;
+      font-size: 1rem;
       border: 1px solid var(--border);
       background: var(--surface);
     }}
@@ -255,7 +281,7 @@ def render_workbench_html(*, default_target: str, capabilities: dict[str, bool])
       padding: 14px 16px;
     }}
     .kpi-label {{
-      font-size: 13.5px;
+      font-size: 1rem;
       color: var(--ink-2);
       margin-bottom: 4px;
     }}
@@ -283,7 +309,7 @@ def render_workbench_html(*, default_target: str, capabilities: dict[str, bool])
       border: 1px solid transparent;
       background: transparent;
       color: var(--ink-2);
-      font-size: 14.5px;
+      font-size: 1rem;
       font-weight: 550;
       cursor: pointer;
       white-space: nowrap;
@@ -315,7 +341,7 @@ def render_workbench_html(*, default_target: str, capabilities: dict[str, bool])
     .alert-list {{
       margin: 0;
       padding-left: 18px;
-      font-size: 14.5px;
+      font-size: 1rem;
     }}
     .filter-bar {{
       display: flex;
@@ -337,7 +363,7 @@ def render_workbench_html(*, default_target: str, capabilities: dict[str, bool])
       border: 1px solid var(--border-strong);
       background: var(--surface);
       color: var(--ink-2);
-      font-size: 13.5px;
+      font-size: 1rem;
       cursor: pointer;
       white-space: nowrap;
     }}
@@ -353,7 +379,7 @@ def render_workbench_html(*, default_target: str, capabilities: dict[str, bool])
       border: 1px solid var(--border-strong);
       border-radius: 6px;
       background: var(--surface);
-      font-size: 14px;
+      font-size: 1rem;
     }}
     .finding {{
       background: var(--surface);
@@ -386,7 +412,7 @@ def render_workbench_html(*, default_target: str, capabilities: dict[str, bool])
       display: inline-block;
       padding: 2px 8px;
       border-radius: 5px;
-      font-size: 12.5px;
+      font-size: 1rem;
       font-weight: 600;
       white-space: nowrap;
     }}
@@ -401,7 +427,7 @@ def render_workbench_html(*, default_target: str, capabilities: dict[str, bool])
       border-radius: 7px;
       padding: 9px 12px;
       margin: 10px 0 12px;
-      font-size: 14px;
+      font-size: 1rem;
       color: #713f12;
       display: flex;
       flex-wrap: wrap;
@@ -449,7 +475,7 @@ def render_workbench_html(*, default_target: str, capabilities: dict[str, bool])
       white-space: pre-wrap;
       word-break: break-word;
       font-family: "Cascadia Code", "JetBrains Mono", Consolas, monospace;
-      font-size: 13px;
+      font-size: 1rem;
       line-height: 1.55;
     }}
     .finding-actions {{
@@ -469,7 +495,7 @@ def render_workbench_html(*, default_target: str, capabilities: dict[str, bool])
       border-radius: 7px;
       overflow-x: auto;
       font-family: "Cascadia Code", "JetBrains Mono", Consolas, monospace;
-      font-size: 13px;
+      font-size: 1rem;
       line-height: 1.55;
       white-space: pre;
     }}
@@ -499,7 +525,7 @@ def render_workbench_html(*, default_target: str, capabilities: dict[str, bool])
     }}
     .field-group label {{
       display: block;
-      font-size: 13.5px;
+      font-size: 1rem;
       font-weight: 550;
       color: var(--ink-2);
       margin-bottom: 5px;
@@ -512,7 +538,7 @@ def render_workbench_html(*, default_target: str, capabilities: dict[str, bool])
       border-radius: 6px;
       background: var(--surface);
       color: var(--ink);
-      font-size: 14.5px;
+      font-size: 1rem;
     }}
     .range-row {{
       display: flex;
@@ -551,7 +577,7 @@ def render_workbench_html(*, default_target: str, capabilities: dict[str, bool])
       padding: 10px 12px;
       border-bottom: 1px solid var(--border);
       text-align: left;
-      font-size: 14px;
+      font-size: 1rem;
       vertical-align: top;
     }}
     table.data-table th {{
@@ -566,7 +592,7 @@ def render_workbench_html(*, default_target: str, capabilities: dict[str, bool])
       display: inline-block;
       padding: 2px 9px;
       border-radius: 5px;
-      font-size: 13px;
+      font-size: 1rem;
       font-weight: 650;
       white-space: nowrap;
     }}
@@ -614,7 +640,7 @@ def render_workbench_html(*, default_target: str, capabilities: dict[str, bool])
       margin-top: 16px;
     }}
     .blame-tag {{
-      font-size: 12px;
+      font-size: 1rem;
       color: var(--ink-3);
       margin-top: 6px;
     }}
@@ -623,7 +649,7 @@ def render_workbench_html(*, default_target: str, capabilities: dict[str, bool])
       flex-wrap: wrap;
       gap: 14px;
       align-items: center;
-      font-size: 13px;
+      font-size: 1rem;
       color: var(--ink-2);
       margin-bottom: 12px;
     }}
@@ -675,30 +701,30 @@ def render_workbench_html(*, default_target: str, capabilities: dict[str, bool])
     </section>
 
     <section class="drop-zone" id="drop-zone" aria-label="多文件拖拽体检区">
-      <span>拖入文档（MD/PDF/DOCX）、表格（CSV/XLSX）、代码（Py/TS/Go/Java/SQL）、配置（TOML/Properties/OpenAPI）或 Prompt 即时体检</span>
+      <span>将制度、表格、代码、配置或提示词一起拖到这里</span>
       <div>
         <input type="file" id="file-picker" multiple style="display:none">
-        <button type="button" class="btn small" id="pick-files-btn">选择多文件上传</button>
+        <button type="button" class="btn small" id="pick-files-btn">选择文件</button>
       </div>
     </section>
 
     <div class="status-toast" id="toast" role="status" aria-live="polite"></div>
 
     <section class="kpi-grid" id="kpi-grid" aria-label="核心指标">
-      <div class="kpi"><div class="kpi-label">扫描介质</div><div class="kpi-value num" id="kpi-media">-</div></div>
-      <div class="kpi"><div class="kpi-label">抽取不变量</div><div class="kpi-value num" id="kpi-invs">-</div></div>
-      <div class="kpi"><div class="kpi-label">活跃矛盾</div><div class="kpi-value num" id="kpi-findings">-</div></div>
-      <div class="kpi"><div class="kpi-label">严重阻塞</div><div class="kpi-value num crit" id="kpi-critical">-</div></div>
-      <div class="kpi"><div class="kpi-label">Z3 SMT 证实</div><div class="kpi-value num" id="kpi-smt">-</div></div>
-      <div class="kpi"><div class="kpi-label">已签收豁免</div><div class="kpi-value num ok" id="kpi-suppressed">-</div></div>
+      <div class="kpi"><div class="kpi-label">扫描文件</div><div class="kpi-value num" id="kpi-media">-</div></div>
+      <div class="kpi"><div class="kpi-label">抽取规则</div><div class="kpi-value num" id="kpi-invs">-</div></div>
+      <div class="kpi"><div class="kpi-label">冲突对</div><div class="kpi-value num" id="kpi-findings">-</div></div>
+      <div class="kpi"><div class="kpi-label">严重冲突对</div><div class="kpi-value num crit" id="kpi-critical">-</div></div>
+      <div class="kpi"><div class="kpi-label">Z3 验证</div><div class="kpi-value num" id="kpi-smt">-</div></div>
+      <div class="kpi"><div class="kpi-label">已豁免</div><div class="kpi-value num ok" id="kpi-suppressed">-</div></div>
     </section>
 
     <nav class="nav-tabs" aria-label="工作区切换">
-      <button type="button" class="tab-btn active" data-tab="findings">冲突证据台</button>
-      <button type="button" class="tab-btn" data-tab="graph">跨介质冲突拓扑图</button>
-      <button type="button" class="tab-btn" data-tab="sandbox">Z3 反例试算沙盒</button>
-      <button type="button" class="tab-btn" data-tab="patches">对齐补丁与写回</button>
-      <button type="button" class="tab-btn" data-tab="trend">漂移趋势与豁免台账</button>
+      <button type="button" class="tab-btn active" data-tab="findings">冲突对照</button>
+      <button type="button" class="tab-btn" data-tab="graph">来源关系</button>
+      <button type="button" class="tab-btn" data-tab="sandbox">反例试算</button>
+      <button type="button" class="tab-btn" data-tab="patches">补丁预览与写回</button>
+      <button type="button" class="tab-btn" data-tab="trend">趋势与豁免</button>
     </nav>
 
     <!-- Tab 1: Findings -->
@@ -709,12 +735,16 @@ def render_workbench_html(*, default_target: str, capabilities: dict[str, bool])
       <div class="filter-bar">
         <div class="filter-pills" id="sev-pills">
           <button type="button" class="pill-btn active" data-sev="all">全部</button>
-          <button type="button" class="pill-btn" data-sev="critical">Critical</button>
-          <button type="button" class="pill-btn" data-sev="high">High</button>
-          <button type="button" class="pill-btn" data-sev="medium">Medium</button>
+          <button type="button" class="pill-btn" data-sev="critical">严重</button>
+          <button type="button" class="pill-btn" data-sev="high">高</button>
+          <button type="button" class="pill-btn" data-sev="medium">中</button>
+          <button type="button" class="pill-btn" data-sev="low">低</button>
         </div>
-        <input type="search" id="finding-search" class="search-box" placeholder="按概念、文件名或反例筛选">
+        <select id="group-filter" aria-label="按业务概念筛选" class="search-box"></select>
+        <input type="search" aria-label="查找冲突" id="finding-search" class="search-box" placeholder="按概念、文件名或反例筛选">
       </div>
+      <div class="filter-bar"><span id="matches" role="status"></span>
+        <button type="button" class="btn small" id="clear-filter">重置筛选</button></div>
       <div id="findings-container"></div>
     </section>
 
@@ -723,7 +753,7 @@ def render_workbench_html(*, default_target: str, capabilities: dict[str, bool])
       <div class="panel">
         <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:baseline;gap:12px;margin-bottom:8px;">
           <h2 style="margin:0;">跨介质依赖与冲突拓扑图</h2>
-          <span style="font-size:13px;color:var(--ink-3);">点击任意文件节点或红色连线可直接跳转筛选该文件冲突</span>
+          <span style="font-size: 1rem;color:var(--ink-3);">选择文件或连线，查看对应的冲突对</span>
         </div>
         <div class="graph-legend">
           <span><span class="legend-dot" style="background:#dc2626"></span>Critical 严重冲突</span>
@@ -783,17 +813,18 @@ def render_workbench_html(*, default_target: str, capabilities: dict[str, bool])
     <section class="tab-pane" id="pane-patches">
       <div class="panel">
         <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:10px;margin-bottom:14px;">
-          <h2 style="margin:0;">聚合 Unified Diff（git apply 就绪）</h2>
+          <h2 style="margin:0;">候选修改</h2>
           <div style="display:flex;flex-wrap:wrap;gap:8px;">
             <button type="button" class="btn small" id="export-html-btn">导出 HTML 报告</button>
             <button type="button" class="btn small" id="export-sarif-btn">导出 SARIF</button>
             <button type="button" class="btn small" id="copy-diff-btn">复制补丁</button>
             <button type="button" class="btn small" id="download-diff-btn">下载 alignment.diff</button>
             <button type="button" class="btn small" id="dry-apply-btn">预演应用（Dry Run）</button>
-            <button type="button" class="btn small danger" id="real-apply-btn">原子写回对齐</button>
+            <button type="button" class="btn small danger" id="real-apply-btn">应用补丁</button>
           </div>
         </div>
-        <div id="patch-feedback"></div>
+        <p id="review-note">写回前核对生效日期、适用人群、工具权限和计费基数。补丁只覆盖识别到的规则，各文件分别写回。</p>
+        <div id="patch-feedback" role="status"></div>
         <pre class="diff-view" id="patch-diff-box">尚无自动补丁。</pre>
       </div>
     </section>
@@ -963,8 +994,18 @@ def render_workbench_html(*, default_target: str, capabilities: dict[str, bool])
 
     function renderBundle(bundle) {{
       currentBundle = bundle;
+      document.getElementById('patch-feedback').textContent = '';
       const report = bundle.report;
       const st = report.stats || {{}};
+      const choices = new Map();
+      for (const f of report.findings || []) {{
+        if (!choices.has(f.concept_key)) choices.set(f.concept_key, {{name:f.concept_label, count:0}});
+        choices.get(f.concept_key).count++;
+      }}
+      const oldGroup = filter.value;
+      filter.replaceChildren(new Option('全部概念（' + choices.size + '）',''));
+      for (const [key, entry] of choices) filter.add(new Option(entry.name + '　' + entry.count + ' 对', key));
+      if (choices.has(oldGroup)) filter.value = oldGroup;
 
       document.getElementById('kpi-media').textContent = st.artifacts_scanned ?? 0;
       document.getElementById('kpi-invs').textContent = st.invariants_extracted ?? 0;
@@ -981,7 +1022,13 @@ def render_workbench_html(*, default_target: str, capabilities: dict[str, bool])
       renderTrendAndLedger(bundle);
     }}
 
+    const filter = document.getElementById('group-filter');
+    filter.onchange = () => {{ if (currentBundle) renderFindings(currentBundle.report); }};
+    document.getElementById('clear-filter').onclick = () => filterByPathAndSwitch('');
     function filterByPathAndSwitch(filePath) {{
+      filter.value = '';
+      activeSev = 'all';
+      document.querySelectorAll('#sev-pills .pill-btn').forEach(b => b.classList.toggle('active', b.dataset.sev === 'all'));
       document.getElementById('finding-search').value = filePath;
       document.querySelectorAll('.tab-btn').forEach(b => b.classList.toggle('active', b.dataset.tab === 'findings'));
       document.querySelectorAll('.tab-pane').forEach(p => p.classList.toggle('active', p.id === 'pane-findings'));
@@ -998,7 +1045,7 @@ def render_workbench_html(*, default_target: str, capabilities: dict[str, bool])
       }}
 
       const cols = [
-        {{ key: 'doc', title: '制度文档 Doc', color: '#1d4ed8' }},
+        {{ key: 'doc', title: '制度文档 Doc', color: '#096654' }},
         {{ key: 'table', title: '报价表格 Table', color: '#0f766e' }},
         {{ key: 'code', title: '代码与配置 Code', color: '#374151' }},
         {{ key: 'prompt', title: 'Agent 提示词 Prompt', color: '#7c2d12' }}
@@ -1038,7 +1085,7 @@ def render_workbench_html(*, default_target: str, capabilities: dict[str, bool])
 
       const activeCols = cols.filter(c => byCol[c.key].length > 0);
       const gapX = 68;
-      const nodeW = 224;
+      const nodeW = 248;
       const nodeH = 56;
       const gapY = 28;
       const padX = 28;
@@ -1082,22 +1129,22 @@ def render_workbench_html(*, default_target: str, capabilities: dict[str, bool])
 
       activeCols.forEach((col, cIdx) => {{
         const x = padX + cIdx * (nodeW + gapX);
-        colsSvg += `<text x="${{x + nodeW / 2}}" y="${{headerY}}" text-anchor="middle" font-size="13" font-weight="650" fill="${{col.color}}">${{esc(col.title)}}</text>`;
-        colsSvg += `<line x1="${{x}}" y1="${{headerY + 10}}" x2="${{x + nodeW}}" y2="${{headerY + 10}}" stroke="#dfded5" stroke-width="1"/>`;
+        colsSvg += `<text x="${{x + nodeW / 2}}" y="${{headerY}}" text-anchor="middle" font-size="16" font-weight="650" fill="${{col.color}}">${{esc(col.title)}}</text>`;
+        colsSvg += `<line x1="${{x}}" y1="${{headerY + 10}}" x2="${{x + nodeW}}" y2="${{headerY + 10}}" stroke="#d3dfd9" stroke-width="1"/>`;
         const list = byCol[col.key];
         list.forEach((item, rIdx) => {{
           const y = padTop + rIdx * (nodeH + gapY);
           const cnt = conflictCountByPath.get(item.path) || 0;
           posMap.set(item.path, {{ x, y, cx: x + nodeW / 2, cy: y + nodeH / 2, colIdx: cIdx, rowIdx: rIdx }});
-          const shortName = item.path.length > 26 ? ('...' + item.path.slice(-23)) : item.path;
-          const borderCol = cnt > 0 ? '#dc2626' : '#c6c4b8';
+          const shortName = item.path.length > 21 ? ('…' + item.path.slice(-20)) : item.path;
+          const borderCol = cnt > 0 ? '#dc2626' : '#b6c8bf';
           const bgFill = cnt > 0 ? '#fffaf9' : '#ffffff';
           nodesSvg += `
-            <g class="topo-node" onclick="filterByPathAndSwitch('${{esc(item.path)}}')">
+            <g class="topo-node" data-source="${{esc(item.path)}}" role="button" tabindex="0">
               <title>${{esc(item.path)}}（不变量 ${{item.invs}} 条，涉及冲突 ${{cnt}} 处）</title>
               <rect x="${{x}}" y="${{y}}" width="${{nodeW}}" height="${{nodeH}}" rx="7" fill="${{bgFill}}" stroke="${{borderCol}}" stroke-width="${{cnt > 0 ? 1.6 : 1}}"/>
-              <text x="${{x + 11}}" y="${{y + 23}}" font-size="11.5" font-weight="600" fill="#17171a" class="mono">${{esc(shortName)}}</text>
-              <text x="${{x + 11}}" y="${{y + 42}}" font-size="11.5" fill="#6c6c75">不变量 ${{item.invs}} 条 · 冲突 ${{cnt}} 处</text>
+              <text x="${{x + 11}}" y="${{y + 23}}" font-size="16" font-weight="600" fill="#192e2d" class="mono">${{esc(shortName)}}</text>
+              <text x="${{x + 11}}" y="${{y + 42}}" font-size="16" fill="#526666">不变量 ${{item.invs}} 条　冲突 ${{cnt}} 处</text>
             </g>`;
         }});
       }});
@@ -1110,8 +1157,8 @@ def render_workbench_html(*, default_target: str, capabilities: dict[str, bool])
         const col = sevColor[e.maxSev] || '#64748b';
         const sw = Math.min(3.2, 1.4 + e.count * 0.3);
         const conceptsTxt = Array.from(e.concepts).join(', ');
-        edgesSvg += `<path class="topo-edge" d="${{d}}" fill="none" stroke="${{col}}" stroke-width="${{sw.toFixed(2)}}" onclick="filterByPathAndSwitch('${{esc(e.b)}}')"><title>${{esc(e.a)}} ↔ ${{esc(e.b)}}：${{e.count}} 处冲突（${{esc(conceptsTxt)}}）</title></path>`;
-        labelsSvg += `<g style="pointer-events:none;"><rect x="${{lx - 14}}" y="${{ly - 9}}" width="28" height="18" rx="9" fill="#ffffff" stroke="${{col}}" stroke-width="1.1"/><text x="${{lx}}" y="${{ly + 4}}" text-anchor="middle" font-size="11" font-weight="650" fill="${{col}}">×${{e.count}}</text></g>`;
+        edgesSvg += `<path class="topo-edge" d="${{d}}" fill="none" stroke="${{col}}" stroke-width="${{sw.toFixed(2)}}" data-source="${{esc(e.b)}}" role="button" tabindex="0"><title>${{esc(e.a)}} ↔ ${{esc(e.b)}}：${{e.count}} 处冲突（${{esc(conceptsTxt)}}）</title></path>`;
+        labelsSvg += `<g style="pointer-events:none;"><rect x="${{lx - 14}}" y="${{ly - 9}}" width="28" height="18" rx="9" fill="#ffffff" stroke="${{col}}" stroke-width="1.1"/><text x="${{lx}}" y="${{ly + 4}}" text-anchor="middle" font-size="16" font-weight="650" fill="${{col}}">×${{e.count}}</text></g>`;
       }}
 
       // 1. Adjacent-column edges (clean straight/curved bridges strictly inside the inter-column gutter)
@@ -1191,7 +1238,17 @@ def render_workbench_html(*, default_target: str, capabilities: dict[str, bool])
         }}
       }});
 
-      wrap.innerHTML = `<svg width="100%" viewBox="0 0 ${{svgW}} ${{svgH}}" role="img" aria-label="跨介质冲突拓扑图">${{colsSvg}}${{edgesSvg}}${{nodesSvg}}${{labelsSvg}}</svg>`;
+      wrap.innerHTML = `<svg width="${{svgW}}" viewBox="0 0 ${{svgW}} ${{svgH}}" role="group" aria-label="跨介质冲突拓扑图">${{colsSvg}}${{edgesSvg}}${{nodesSvg}}${{labelsSvg}}</svg>`;
+      for (const item of wrap.querySelectorAll('[data-source]')) {{
+        item.onclick = () => filterByPathAndSwitch(item.dataset.source);
+        item.onkeydown = e => {{
+          if (e.key === 'Enter' || e.key === ' ') {{
+            e.preventDefault();
+            filterByPathAndSwitch(item.dataset.source);
+            document.getElementById('finding-search').focus();
+          }}
+        }};
+      }}
     }}
 
     function renderDeadlocksAndExpired(report) {{
@@ -1205,8 +1262,8 @@ def render_workbench_html(*, default_target: str, capabilities: dict[str, bool])
 
       const dlSlot = document.getElementById('deadlock-slot');
       if (report.deadlocks && report.deadlocks.length) {{
-        dlSlot.innerHTML = '<div class="alert-panel"><div class="alert-title">Z3 SMT 形式化死锁告警（' + report.deadlocks.length + '）</div><ul class="alert-list">' +
-          report.deadlocks.map(d => '<li>' + esc(d.summary) + '</li>').join('') + '</ul></div>';
+        dlSlot.innerHTML = '<details class="alert-panel"><summary class="alert-title">联合约束无解（' + report.deadlocks.length + '）</summary><ul class="alert-list">' +
+          report.deadlocks.map(d => '<li>' + esc(d.summary) + '</li>').join('') + '</ul></details>';
       }} else {{
         dlSlot.innerHTML = '';
       }}
@@ -1226,11 +1283,13 @@ def render_workbench_html(*, default_target: str, capabilities: dict[str, bool])
       const items = (report.findings || []).filter(f => {{
         const okSev = activeSev === 'all' || f.severity === activeSev;
         const blob = (f.id + ' ' + f.concept_key + ' ' + f.title + ' ' + f.left.source.path + ' ' + f.right.source.path + ' ' + (f.witness_summary || '')).toLowerCase();
-        return okSev && (!q || blob.indexOf(q) !== -1);
+        return (!filter.value || f.concept_key === filter.value) && okSev && (!q || blob.includes(q));
       }});
 
+      const visibleGroups = new Set(items.map(f => f.concept_key));
+      document.getElementById('matches').textContent = visibleGroups.size + ' 个概念　' + items.length + ' / ' + report.findings.length + ' 对冲突';
       if (!items.length) {{
-        wrap.innerHTML = '<div class="empty">当前筛选条件下无跨介质业务矛盾。</div>';
+        wrap.innerHTML = '<div class="empty">没有匹配项，可重置筛选后再查看。</div>';
         return;
       }}
 
@@ -1240,7 +1299,7 @@ def render_workbench_html(*, default_target: str, capabilities: dict[str, bool])
           ? '<div class="witness-box ' + (f.interval_disjoint ? 'unsat' : '') + '"><strong>' + (f.smt_verified ? 'Z3 SMT 反例见证' : '反例见证') + '</strong><span>' + esc(f.witness_summary) + '</span></div>'
           : '';
         const diffHtml = f.unified_diff
-          ? '<details style="margin-top:8px;"><summary style="cursor:pointer;color:var(--accent);font-size:13.5px;font-weight:550;">查看对齐补丁 Diff</summary><pre class="diff-view">' + esc(f.unified_diff) + '</pre></details>'
+          ? '<details style="margin-top:8px;"><summary style="cursor:pointer;color:var(--accent);font-size: 1rem;font-weight:550;">查看对齐补丁 Diff</summary><pre class="diff-view">' + esc(f.unified_diff) + '</pre></details>'
           : '';
         const leftLoc = f.left.source.path + ':' + f.left.source.line_start;
         const rightLoc = f.right.source.path + ':' + f.right.source.line_start;
@@ -1249,7 +1308,7 @@ def render_workbench_html(*, default_target: str, capabilities: dict[str, bool])
           const parts = ['@' + src.last_author];
           if (src.last_modified_date) parts.push(src.last_modified_date);
           if (typeof src.stale_days === 'number') parts.push('滞后 ' + src.stale_days + ' 天');
-          return '<div class="blame-tag mono">Git 归因: ' + esc(parts.join(' · ')) + '</div>';
+          return '<div class="blame-tag mono">Git 归因: ' + esc(parts.join('　')) + '</div>';
         }};
         return `
           <article class="finding">
@@ -1286,8 +1345,8 @@ def render_workbench_html(*, default_target: str, capabilities: dict[str, bool])
             </div>
             ${{diffHtml}}
             <div class="finding-actions">
-              <button type="button" class="btn small" onclick="jumpToSandbox('${{esc(f.concept_key)}}', ${{f.witness_value != null ? f.witness_value : 'null'}})">在 Z3 沙盒中试算</button>
-              ${{!isEph ? `<button type="button" class="btn small" onclick="openSuppressModal('${{esc(f.concept_key)}}', '${{esc(f.right.source.path)}}')">签收临时豁免</button>` : ''}}
+              <button type="button" class="btn small" data-concept="${{esc(f.concept_key)}}" onclick="jumpToSandbox(this.dataset.concept, ${{f.witness_value != null ? f.witness_value : 'null'}})">在 Z3 沙盒中试算</button>
+              ${{!isEph ? `<button type="button" class="btn small" data-concept="${{esc(f.concept_key)}}" data-path="${{esc(f.right.source.path)}}" onclick="openSuppressModal(this.dataset.concept, this.dataset.path)">签收临时豁免</button>` : ''}}
             </div>
           </article>
         `;
@@ -1387,11 +1446,11 @@ def render_workbench_html(*, default_target: str, capabilities: dict[str, bool])
           const lbl = v.decision === 'allow' ? '放行 ALLOW' : (v.decision === 'reject' ? '拒绝 REJECT' : '不适用 N/A');
           const scopeCell = v.decision === 'not_applicable' ? v.detail : (v.conditions || '全局');
           return `<tr>
-            <td class="mono nowrap">${{esc(v.location)}}</td>
-            <td class="nowrap">${{esc(MEDIUM_LABELS[v.medium] || v.medium)}}</td>
-            <td class="mono nowrap">${{esc(v.rule_display)}}</td>
-            <td>${{esc(scopeCell)}}</td>
-            <td class="nowrap"><span class="verdict-pill ${{cls}}">${{lbl}}</span></td>
+            <td data-label="源码定位" class="mono nowrap">${{esc(v.location)}}</td>
+            <td data-label="介质" class="nowrap">${{esc(MEDIUM_LABELS[v.medium] || v.medium)}}</td>
+            <td data-label="规则约束" class="mono nowrap">${{esc(v.rule_display)}}</td>
+            <td data-label="适用条件">${{esc(scopeCell)}}</td>
+            <td data-label="裁决" class="nowrap"><span class="verdict-pill ${{cls}}">${{lbl}}</span></td>
           </tr>`;
         }}).join('');
         document.getElementById('sb-results').innerHTML = `
@@ -1407,8 +1466,11 @@ def render_workbench_html(*, default_target: str, capabilities: dict[str, bool])
 
     function renderPatches(bundle) {{
       const diffBox = document.getElementById('patch-diff-box');
-      diffBox.textContent = (bundle.unified_diff && bundle.unified_diff.trim()) ? bundle.unified_diff : '当前扫描无需自动对齐补丁。';
+      diffBox.textContent = (bundle.unified_diff && bundle.unified_diff.trim()) ? bundle.unified_diff : '暂无可导出的自动补丁。请核对仍需人工处理的记录。';
       const disabled = !!bundle.is_ephemeral || !(bundle.unified_diff && bundle.unified_diff.trim());
+      for (const id of ['copy-diff-btn','download-diff-btn']) {{
+        document.getElementById(id).disabled = !bundle.unified_diff?.trim();
+      }}
       document.getElementById('dry-apply-btn').disabled = disabled;
       document.getElementById('real-apply-btn').disabled = disabled;
     }}
@@ -1431,11 +1493,11 @@ def render_workbench_html(*, default_target: str, capabilities: dict[str, bool])
         const dots = runs.map((r, i) => {{
           const cx = pad + i * stepX;
           const cy = h - pad - (r.findings_total / maxVal) * (h - pad * 2);
-          return `<circle cx="${{cx}}" cy="${{cy}}" r="4" fill="#17171a"><title>#${{r.id}} 总计 ${{r.findings_total}} / Critical ${{r.critical}}</title></circle>`;
+          return `<circle cx="${{cx}}" cy="${{cy}}" r="4" fill="#192e2d"><title>#${{r.id}} 总计 ${{r.findings_total}} / Critical ${{r.critical}}</title></circle>`;
         }}).join('');
         chartWrap.innerHTML = `
           <svg viewBox="0 0 ${{w}} ${{h}}" class="trend-chart" role="img" aria-label="历史矛盾趋势折线">
-            <polyline fill="none" stroke="#17171a" stroke-width="2.2" points="${{ptsAll}}"></polyline>
+            <polyline fill="none" stroke="#192e2d" stroke-width="2.2" points="${{ptsAll}}"></polyline>
             <polyline fill="none" stroke="#b91c1c" stroke-width="2" stroke-dasharray="5 4" points="${{ptsCrit}}"></polyline>
             ${{dots}}
           </svg>
@@ -1458,12 +1520,12 @@ def render_workbench_html(*, default_target: str, capabilities: dict[str, bool])
             <thead><tr><th>编号</th><th>概念键</th><th>路径范围</th><th>到期日</th><th>原因</th><th>操作</th></tr></thead>
             <tbody>
               ${{rules.map(r => `<tr>
-                <td class="mono">${{esc(r.id)}}</td>
-                <td class="mono">${{esc(r.concept_key)}}</td>
-                <td class="mono">${{esc(r.path || '*')}}</td>
-                <td class="mono">${{esc(r.expires || '无期限')}}</td>
-                <td>${{esc(r.reason)}}</td>
-                <td><button type="button" class="btn small" onclick="undoSuppression('${{esc(r.id)}}')">撤销</button></td>
+                <td data-label="编号" class="mono">${{esc(r.id)}}</td>
+                <td data-label="概念键" class="mono">${{esc(r.concept_key)}}</td>
+                <td data-label="路径范围" class="mono">${{esc(r.path || '*')}}</td>
+                <td data-label="到期日" class="mono">${{esc(r.expires || '无期限')}}</td>
+                <td data-label="原因">${{esc(r.reason)}}</td>
+                <td data-label="操作"><button type="button" class="btn small" data-key="${{esc(r.id)}}" onclick="undoSuppression(this.dataset.key)">撤销</button></td>
               </tr>`).join('')}}
             </tbody>
           </table>
@@ -1522,7 +1584,7 @@ def render_workbench_html(*, default_target: str, capabilities: dict[str, bool])
 
     // Patch actions
     async function applyPatches(dryRun) {{
-      if (!dryRun && !confirm('确认将自动对齐补丁原子写回目标文件？建议先使用 Dry Run 预演。')) return;
+      if (!dryRun && !confirm('确认按当前补丁逐个写回目标文件？可先预演核对。')) return;
       try {{
         const resp = await fetch('/api/patch/apply', {{
           method: 'POST',
@@ -1530,17 +1592,21 @@ def render_workbench_html(*, default_target: str, capabilities: dict[str, bool])
           body: JSON.stringify({{
             target: document.getElementById('target-input').value.trim(),
             dry_run: dryRun,
+            reviewed_root: currentBundle.report.project_root,
+            reviewed_diff: currentBundle.unified_diff,
             open_discovery: document.getElementById('open-discovery-toggle').checked
           }})
         }});
         const data = await resp.json();
         if (!resp.ok) throw new Error(data.detail || '补丁操作失败');
         const r = data.apply_result;
-        document.getElementById('patch-feedback').innerHTML =
-          `<div class="verdict-banner aligned" style="margin-bottom:12px;">${{r.dry_run ? '预演结果（未修改磁盘）' : '原子写回完成'}}：涉及 ${{r.files_modified.length}} 个文件，生效 ${{r.edits_applied}} 处，跳过 ${{r.edits_skipped}} 处。</div>`;
         if (!dryRun) renderBundle(data);
+        clearToast();
+        document.getElementById('patch-feedback').innerHTML =
+          `<div class="verdict-banner aligned" style="margin-bottom:12px;">${{r.dry_run ? '预演结果（未修改磁盘）' : '已按文件写回'}}：涉及 ${{r.files_modified.length}} 个文件，生效 ${{r.edits_applied}} 处，跳过 ${{r.edits_skipped}} 处。</div>`;
+
       }} catch (err) {{
-        showToast(err.message || String(err), 'error');
+        document.getElementById('patch-feedback').textContent = err.message || String(err);
       }}
     }}
 
@@ -1580,8 +1646,12 @@ def render_workbench_html(*, default_target: str, capabilities: dict[str, bool])
     }});
     document.getElementById('copy-diff-btn').addEventListener('click', async () => {{
       const txt = document.getElementById('patch-diff-box').textContent || '';
-      await navigator.clipboard.writeText(txt);
-      showToast('已复制 Unified Diff 到剪贴板', 'ok');
+      try {{
+        await navigator.clipboard.writeText(txt);
+        showToast('已复制补丁', 'ok');
+      }} catch {{
+        showToast('无法使用剪贴板，可下载补丁。', 'error');
+      }}
     }});
     document.getElementById('download-diff-btn').addEventListener('click', () => {{
       const txt = document.getElementById('patch-diff-box').textContent || '';

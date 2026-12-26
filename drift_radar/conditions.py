@@ -53,6 +53,15 @@ TIER_SYNONYMS: dict[str, str] = {
     "试用版": "free",
 }
 
+# Consume the longest alias at each position. A nested alias in 私有化旗舰版
+# does not imply a second cohort, while a separate 旗舰版 still does.
+_TIER_RE = re.compile(
+    "|".join(
+        rf"\b{re.escape(token)}\b" if token.isascii() else re.escape(token)
+        for token in sorted(TIER_SYNONYMS, key=len, reverse=True)
+    )
+)
+
 PHASE_SYNONYMS: dict[str, str] = {
     "first_year": "first_year",
     "first-year": "first_year",
@@ -276,27 +285,27 @@ def _op_word_to_sym(word: str) -> str:
     return "=="
 
 
+def without_amount_guard(text: str) -> str:
+    """Skip a conditional order amount when looking for the rule's own monetary limit."""
+    match = _AMOUNT_GUARD_RE.search(text)
+    if match:
+        rest = text[match.end():]
+        if re.match(r"\s*(?:时|则)", rest) and re.search(r"\d", rest):
+            return text[:match.start()] + rest
+    return text
+
+
 def extract_text_conditions(text: str, *, include_order_type: bool = False) -> list[ConditionPredicate]:
     """Extract structured multi-dimensional conditions from Chinese/English prose clauses."""
     lowered = text.lower()
     preds: list[ConditionPredicate] = []
 
     # 1. Customer tier cohort detection (supports multi-tier union like "企业版与专业版")
-    matched_tiers: list[str] = []
-    # Check longest tokens first to avoid substring collisions
-    for token, canon in sorted(TIER_SYNONYMS.items(), key=lambda kv: -len(kv[0])):
-        if re.fullmatch(r"[a-z0-9_-]+", token):
-            if re.search(rf"\b{re.escape(token)}\b", lowered):
-                if canon not in matched_tiers:
-                    matched_tiers.append(canon)
-        else:
-            if token in lowered:
-                if canon not in matched_tiers:
-                    matched_tiers.append(canon)
+    matched_tiers = sorted({TIER_SYNONYMS[m.group()] for m in _TIER_RE.finditer(lowered)})
     if len(matched_tiers) == 1:
         preds.append(ConditionPredicate(var="customer_tier", op="==", value=matched_tiers[0]))
     elif len(matched_tiers) > 1:
-        preds.append(ConditionPredicate(var="customer_tier", op="in", value=sorted(matched_tiers)))
+        preds.append(ConditionPredicate(var="customer_tier", op="in", value=matched_tiers))
 
     # 2. Contract phase
     matched_phases: list[str] = []

@@ -310,7 +310,7 @@ class TestV22EnterpriseUpgrades(unittest.TestCase):
             subprocess.run(["git", "config", "user.email", "test@local"], cwd=repo, check=True)
             subprocess.run(["git", "config", "user.name", "Test"], cwd=repo, check=True)
             subprocess.run(["git", "add", "."], cwd=repo, check=True)
-            subprocess.run(["git", "commit", "-m", "init"], cwd=repo, check=True, capture_output=True)
+            subprocess.run(["git", "-c", "commit.gpgsign=false", "commit", "-m", "init"], cwd=repo, check=True, capture_output=True)
 
             # Nothing staged -> --staged passes with exit 0 even with pre-existing legacy drift!
             res_empty = runner.invoke(cli_app, ["scan", str(repo), "--staged", "--fail-on", "high", "--quiet"])

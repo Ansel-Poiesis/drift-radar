@@ -194,7 +194,7 @@ class TestV1Features(unittest.TestCase):
                 encoding="utf-8",
             )
             subprocess.run(["git", "add", "."], cwd=str(repo), check=True)
-            subprocess.run(["git", "commit", "-m", "base"], cwd=str(repo), check=True, capture_output=True)
+            subprocess.run(["git", "-c", "commit.gpgsign=false", "commit", "-m", "base"], cwd=str(repo), check=True, capture_output=True)
 
             # Modify only agent.yaml to introduce a new conflict on auto_approve_limit
             (repo / "agent.yaml").write_text(
@@ -202,7 +202,7 @@ class TestV1Features(unittest.TestCase):
                 encoding="utf-8",
             )
             subprocess.run(["git", "add", "agent.yaml"], cwd=str(repo), check=True)
-            subprocess.run(["git", "commit", "-m", "drift prompt"], cwd=str(repo), check=True, capture_output=True)
+            subprocess.run(["git", "-c", "commit.gpgsign=false", "commit", "-m", "drift prompt"], cwd=str(repo), check=True, capture_output=True)
 
             full_report = DriftCompiler().scan(repo)
             changed = list_git_changed_files(repo, "HEAD~1..HEAD")

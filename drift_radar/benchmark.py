@@ -27,19 +27,39 @@ from rich.table import Table
 
 from drift_radar.engine import DriftCompiler
 from drift_radar.git_diff import filter_report_by_changed_files, list_git_changed_files
+from drift_radar.models import ContradictionFinding
 
 
 @dataclass
 class ExpectedFinding:
-    """Ground-truth contradiction expectation keyed by (concept_key, conflict_type, file_pair)."""
+    """Ground truth for one pair of source locations, independent of report order."""
 
     concept_key: str
     conflict_type: str
     file_a: str
     file_b: str
+    lines: Optional[tuple[int, int]] = None
+    tiers: Optional[tuple[str, str]] = None
 
     def normalized_pair(self) -> tuple[str, str]:
         return (self.file_a, self.file_b) if self.file_a <= self.file_b else (self.file_b, self.file_a)
+
+    def matches(self, finding: ContradictionFinding) -> bool:
+        if finding.concept_key != self.concept_key or finding.conflict_type.value != self.conflict_type:
+            return False
+        # Keep each tier and line attached to its file when the two sides are swapped.
+        for a, b in ((finding.left, finding.right), (finding.right, finding.left)):
+            if (a.source.path, b.source.path) != (self.file_a, self.file_b):
+                continue
+            if self.lines and (a.source.line_start, b.source.line_start) != self.lines:
+                continue
+            if self.tiers and any(
+                inv.condition_signature() != (("customer_tier", "==", tier),)
+                for inv, tier in zip((a, b), self.tiers)
+            ):
+                continue
+            return True
+        return False
 
 
 @dataclass
@@ -64,30 +84,17 @@ class ScenarioBenchmarkResult:
 
 def _score_findings(
     expected: list[ExpectedFinding],
-    detected_findings,
+    detected_findings: list[ContradictionFinding],
 ) -> tuple[int, int, int]:
-    """Match detected findings against ground-truth expectations by (concept, type, file_pair)."""
-    matched_exp: set[int] = set()
-    matched_det: set[int] = set()
-
-    for d_idx, f in enumerate(detected_findings):
-        f_pair = tuple(sorted([f.left.source.path, f.right.source.path]))
-        for e_idx, exp in enumerate(expected):
-            if e_idx in matched_exp:
-                continue
-            if (
-                f.concept_key == exp.concept_key
-                and f.conflict_type.value == exp.conflict_type
-                and f_pair == exp.normalized_pair()
-            ):
-                matched_exp.add(e_idx)
-                matched_det.add(d_idx)
+    """Consume each labeled pair at most once. Extra detections count as false positives."""
+    unmatched = expected.copy()
+    for finding in detected_findings:
+        for index, exp in enumerate(unmatched):
+            if exp.matches(finding):
+                unmatched.pop(index)
                 break
-
-    tp = len(matched_exp)
-    fp = len(detected_findings) - len(matched_det)
-    fn = len(expected) - len(matched_exp)
-    return tp, fp, fn
+    tp = len(expected) - len(unmatched)
+    return tp, len(detected_findings) - tp, len(unmatched)
 
 
 def _metrics(tp: int, fp: int, fn: int) -> tuple[float, float, float]:
@@ -150,19 +157,19 @@ def _run_scenario_saas_polyglot() -> ScenarioBenchmarkResult:
         )
 
         expected = [
-            ExpectedFinding("policy.version", "version_drift", "policy.md", "billing.py"),
-            ExpectedFinding("policy.version", "version_drift", "policy.md", "agent.yaml"),
-            ExpectedFinding("refund.window_days", "unit_basis_conflict", "policy.md", "billing.py"),
-            ExpectedFinding("refund.window_days", "unit_basis_conflict", "policy.md", "agent.yaml"),
-            ExpectedFinding("refund.window_days", "value_conflict", "billing.py", "agent.yaml"),
-            ExpectedFinding("refund.auto_approve_limit", "value_conflict", "policy.md", "billing.py"),
-            ExpectedFinding("refund.auto_approve_limit", "value_conflict", "policy.md", "openapi.yaml"),
-            ExpectedFinding("refund.auto_approve_limit", "value_conflict", "policy.md", "agent.yaml"),
-            ExpectedFinding("refund.auto_approve_limit", "value_conflict", "openapi.yaml", "agent.yaml"),
-            ExpectedFinding("refund.cancellation_fee_rate", "unit_basis_conflict", "policy.md", "billing.py"),
-            ExpectedFinding("refund.cancellation_fee_rate", "value_conflict", "policy.md", "pricing.csv"),
-            ExpectedFinding("refund.custom_deployment_eligible", "polarity_conflict", "policy.md", "billing.py"),
-            ExpectedFinding("refund.custom_deployment_eligible", "polarity_conflict", "policy.md", "agent.yaml"),
+            ExpectedFinding("policy.version", "version_drift", "policy.md", "billing.py", (1, 1)),
+            ExpectedFinding("policy.version", "version_drift", "policy.md", "agent.yaml", (1, 1)),
+            ExpectedFinding("refund.window_days", "unit_basis_conflict", "policy.md", "billing.py", (3, 2)),
+            ExpectedFinding("refund.window_days", "unit_basis_conflict", "policy.md", "agent.yaml", (3, 3)),
+            ExpectedFinding("refund.window_days", "value_conflict", "billing.py", "agent.yaml", (2, 3)),
+            ExpectedFinding("refund.auto_approve_limit", "value_conflict", "policy.md", "billing.py", (4, 3)),
+            ExpectedFinding("refund.auto_approve_limit", "value_conflict", "policy.md", "openapi.yaml", (4, 12)),
+            ExpectedFinding("refund.auto_approve_limit", "value_conflict", "policy.md", "agent.yaml", (4, 4)),
+            ExpectedFinding("refund.auto_approve_limit", "value_conflict", "openapi.yaml", "agent.yaml", (12, 4)),
+            ExpectedFinding("refund.cancellation_fee_rate", "unit_basis_conflict", "policy.md", "billing.py", (5, 4)),
+            ExpectedFinding("refund.cancellation_fee_rate", "value_conflict", "policy.md", "pricing.csv", (5, 3)),
+            ExpectedFinding("refund.custom_deployment_eligible", "polarity_conflict", "policy.md", "billing.py", (6, 5)),
+            ExpectedFinding("refund.custom_deployment_eligible", "polarity_conflict", "policy.md", "agent.yaml", (6, 5)),
         ]
 
         t0 = time.perf_counter()
@@ -221,9 +228,13 @@ def _run_scenario_fintech_smt() -> ScenarioBenchmarkResult:
         )
 
         expected = [
-            ExpectedFinding("refund.window_days", "value_conflict", "policy.md", "rules.py"),
-            ExpectedFinding("refund.window_days", "polarity_conflict", "policy.md", "gateway.go"),
-            ExpectedFinding("refund.window_days", "polarity_conflict", "rules.py", "gateway.go"),
+            ExpectedFinding("refund.window_days", "value_conflict", "policy.md", "rules.py", (3, 4), ("vip", "vip")),
+            ExpectedFinding(
+                "refund.window_days", "polarity_conflict", "policy.md", "gateway.go", (4, 5), ("standard", "standard")
+            ),
+            ExpectedFinding(
+                "refund.window_days", "polarity_conflict", "rules.py", "gateway.go", (6, 5), ("standard", "standard")
+            ),
         ]
 
         t0 = time.perf_counter()
@@ -272,28 +283,20 @@ def _run_scenario_open_discovery() -> ScenarioBenchmarkResult:
         report = DriftCompiler(open_discovery=True).scan(root)
         elapsed = (time.perf_counter() - t0) * 1000.0
 
-        # Check all 3 unknown cross-file pairs detected cleanly
-        expected_pairs = {
-            ("checkout.py", "ecommerce_policy.md"),
-            (".env.prod", "ecommerce_policy.md"),
-        }
-        tp = sum(
-            1
-            for f in report.findings
-            if tuple(sorted([f.left.source.path, f.right.source.path])) in expected_pairs
-            and f.concept_key.startswith("open.")
-        )
-        expected_cnt = 3
-        fp = max(0, len(report.findings) - expected_cnt)
-        fn = max(0, expected_cnt - tp)
-        prec, rec, f1 = _metrics(min(tp, expected_cnt), fp, fn)
+        expected = [
+            ExpectedFinding("open.free_shipping", "value_conflict", "ecommerce_policy.md", "checkout.py", (1, 1)),
+            ExpectedFinding("open.deduction_points", "value_conflict", "ecommerce_policy.md", "checkout.py", (2, 2)),
+            ExpectedFinding("open.attempt_login", "value_conflict", "ecommerce_policy.md", ".env.prod", (3, 1)),
+        ]
+        tp, fp, fn = _score_findings(expected, report.findings)
+        prec, rec, f1 = _metrics(tp, fp, fn)
         return ScenarioBenchmarkResult(
             name="ecommerce_open_discovery",
             description="零配置离线开放域聚类（未知业务规则 MD/Py/.env）",
             media_count=len(report.artifacts),
-            expected_count=expected_cnt,
+            expected_count=len(expected),
             detected_count=len(report.findings),
-            true_positives=min(tp, expected_cnt),
+            true_positives=tp,
             false_positives=fp,
             false_negatives=fn,
             precision=prec,
@@ -394,7 +397,7 @@ def _run_scenario_pr_diff() -> ScenarioBenchmarkResult:
         subprocess.run(["git", "config", "user.email", "bench@test.local"], cwd=root, check=True)
         subprocess.run(["git", "config", "user.name", "Bench"], cwd=root, check=True)
         subprocess.run(["git", "add", "."], cwd=root, check=True)
-        subprocess.run(["git", "commit", "-m", "base"], cwd=root, check=True, capture_output=True)
+        subprocess.run(["git", "-c", "commit.gpgsign=false", "commit", "-m", "base"], cwd=root, check=True, capture_output=True)
 
         # PR modifies only agent.yaml to introduce a new auto-approve limit drift
         (root / "agent.yaml").write_text(
@@ -404,11 +407,11 @@ def _run_scenario_pr_diff() -> ScenarioBenchmarkResult:
             encoding="utf-8",
         )
         subprocess.run(["git", "add", "agent.yaml"], cwd=root, check=True)
-        subprocess.run(["git", "commit", "-m", "pr change"], cwd=root, check=True, capture_output=True)
+        subprocess.run(["git", "-c", "commit.gpgsign=false", "commit", "-m", "pr change"], cwd=root, check=True, capture_output=True)
 
         expected = [
-            ExpectedFinding("refund.auto_approve_limit", "value_conflict", "policy.md", "agent.yaml"),
-            ExpectedFinding("refund.auto_approve_limit", "value_conflict", "legacy.py", "agent.yaml"),
+            ExpectedFinding("refund.auto_approve_limit", "value_conflict", "policy.md", "agent.yaml", (3, 3)),
+            ExpectedFinding("refund.auto_approve_limit", "value_conflict", "legacy.py", "agent.yaml", (3, 3)),
         ]
 
         t0 = time.perf_counter()
@@ -485,12 +488,14 @@ def _run_scenario_spring_cloud_config() -> ScenarioBenchmarkResult:
                 "unit_basis_conflict",
                 "config/policy.toml",
                 "application.properties",
+                (4, 2),
             ),
             ExpectedFinding(
                 "refund.window_days",
                 "value_conflict",
                 "config/policy.toml",
                 "k8s-configmap.yaml",
+                (3, 7),
             ),
         ]
 
@@ -553,8 +558,10 @@ def _run_scenario_cross_concept_assertions() -> ScenarioBenchmarkResult:
         )
 
         expected = [
-            ExpectedFinding("refund.window_days", "invariant_violation", "policy.md", "policy.md"),
-            ExpectedFinding("refund.auto_approve_limit", "invariant_violation", "limits.toml", "policy.md"),
+            ExpectedFinding(
+                "refund.window_days", "invariant_violation", "policy.md", "policy.md", (2, 3), ("vip", "standard")
+            ),
+            ExpectedFinding("refund.auto_approve_limit", "invariant_violation", "limits.toml", "policy.md", (2, 4)),
         ]
 
         t0 = time.perf_counter()
@@ -604,8 +611,12 @@ def _run_scenario_markdown_table_and_ranges() -> ScenarioBenchmarkResult:
         )
 
         expected = [
-            ExpectedFinding("refund.window_days", "value_conflict", "policy_matrix.md", "service.py"),
-            ExpectedFinding("refund.window_days", "value_conflict", "policy_matrix.md", "service.py"),
+            ExpectedFinding(
+                "refund.window_days", "value_conflict", "policy_matrix.md", "service.py", (7, 4), ("vip", "vip")
+            ),
+            ExpectedFinding(
+                "refund.window_days", "value_conflict", "policy_matrix.md", "service.py", (8, 6), ("standard", "standard")
+            ),
         ]
 
         t0 = time.perf_counter()

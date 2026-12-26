@@ -8,11 +8,13 @@ and supports atomic `tmp + fsync + os.replace` application with drift verificati
 from __future__ import annotations
 
 import difflib
+import hashlib
 import os
 import re
 import tempfile
 from collections import defaultdict
 from dataclasses import dataclass, field
+from decimal import Decimal
 from pathlib import Path
 from typing import Optional
 
@@ -20,8 +22,10 @@ from drift_radar.models import (
     AtomicInvariant,
     ConflictType,
     ContradictionFinding,
+    MediumType,
     NormalizedQuantity,
     Operator,
+    PatchSuggestion,
     ScanReport,
 )
 
@@ -40,48 +44,50 @@ class PatchApplyResult:
     unified_diff: str = ""
 
 
-def _format_num_clean(val: float) -> str:
-    if abs(val - round(val)) < 1e-6:
-        return str(int(round(val)))
-    return f"{val:.4f}".rstrip("0").rstrip(".")
-
-
-def _format_target_number(
-    ref_qty: NormalizedQuantity,
-    target_qty: NormalizedQuantity,
-    original_line: str,
+def _literal_replacement(
+    line: str,
+    old: NormalizedQuantity,
+    new: NormalizedQuantity,
 ) -> Optional[str]:
-    """Format the authoritative value in the native numeric representation of the target line."""
-    ref_val = ref_qty.comparable_value if ref_qty.comparable_value is not None else ref_qty.value
-    if ref_val is None:
+    """Convert using the scale of the extracted literal, never unrelated words on its line."""
+    if old.value is None or new.value is None or old.value == 0:
         return None
+    token = re.match(r"\s*(\d+(?:,\d{3})*(?:\.\d+)?)", old.raw_value)
+    if token is None:
+        return None
+    source = token[1]
+    literal = Decimal(source.replace(",", ""))
+    # An extractor may stringify a float where the source uses an integer.
+    if source.endswith(".0"):
+        pattern = re.escape(source[:-2]) + r"(?:\.0)?"
+    else:
+        pattern = re.escape(source)
+    matches = list(re.finditer(rf"(?<![0-9A-Za-z_.+-]){pattern}(?![0-9A-Za-z_]|\.\d)", line))
+    if len(matches) != 1:
+        return None
+    match = matches[0]
+    if old.value == new.value:
+        return line
+    # E.g. 500000 分 was normalized to 5000 元. 2000 元 must be written as 200000 分.
+    number = Decimal(str(new.value)) * literal / Decimal(str(old.value))
+    if not number.is_finite() or number.normalize().as_tuple().exponent < -12:
+        return None
+    replacement = format(number.normalize(), "f")
+    return line[:match.start()] + replacement + line[match.end():]
 
-    if ref_qty.dimension == "rate":
-        # Check if target line uses decimal representation (e.g. `0.05`) vs percentage (`5%`)
-        if "%" in original_line or "百分比" in original_line:
-            return _format_num_clean(ref_val)
-        return _format_num_clean(round(ref_val / 100.0, 6))
 
-    if ref_qty.dimension == "currency":
-        if "万元" in original_line or "万" in original_line:
-            return _format_num_clean(round(ref_val / 10_000.0, 6))
-        if "千元" in original_line:
-            return _format_num_clean(round(ref_val / 1_000.0, 6))
-        return _format_num_clean(ref_val)
-
-    if ref_qty.dimension == "duration":
-        if target_qty.canonical_unit == "minute" and ref_qty.canonical_unit == "minute" and ref_qty.value is not None:
-            return _format_num_clean(ref_qty.value)
-        if ("工作日" in original_line or "business_day" in original_line.lower()) and ref_qty.canonical_unit == "business_day" and ref_qty.value is not None:
-            return _format_num_clean(ref_qty.value)
-        if "小时" in original_line:
-            return _format_num_clean(ref_val * 24.0)
-        return _format_num_clean(round(ref_val))
-
-    if ref_qty.dimension == "count":
-        return _format_num_clean(ref_val)
-
-    return _format_num_clean(ref_val)
+def _calendar_edit_possible(line: str, target: AtomicInvariant, reference: AtomicInvariant) -> bool:
+    """A rough 7/5 comparison is not a working-day calendar implementation."""
+    tq, rq = target.quantity, reference.quantity
+    if rq.dimension != "duration" or tq.canonical_unit == rq.canonical_unit:
+        return True
+    if target.source.medium == MediumType.CODE:
+        return False
+    if {tq.canonical_unit, rq.canonical_unit} != {"business_day", "calendar_day"}:
+        return False
+    if tq.canonical_unit == "calendar_day":
+        return bool(re.search(r"\d+\s*(?:自然日|天)|,天,", line))
+    return "工作日" in line
 
 
 def synthesize_line_replacement(
@@ -95,6 +101,10 @@ def synthesize_line_replacement(
     tq = target_inv.quantity
 
     # Do not blindly rewrite closed interval ranges (`between`) with a single scalar
+    if rq.dimension != tq.dimension or not _calendar_edit_possible(original_line, target_inv, ref_inv):
+        return None
+    if rq.dimension == "currency" and rq.canonical_unit != tq.canonical_unit:
+        return None
     if rq.operator == Operator.BETWEEN or tq.operator == Operator.BETWEEN:
         return None
 
@@ -102,14 +112,16 @@ def synthesize_line_replacement(
     if conflict_type == ConflictType.VERSION_DRIFT and rq.version_tuple and tq.version_tuple:
         old_ver_digits = r"\.".join(str(p) for p in tq.version_tuple)
         new_ver_digits = ".".join(str(p) for p in rq.version_tuple)
-        pattern = re.compile(rf"(v?){old_ver_digits}\b", re.IGNORECASE)
-        if pattern.search(original_line):
+        pattern = re.compile(rf"(?<![\w.])(v?){old_ver_digits}(?![\w.])", re.IGNORECASE)
+        if len(pattern.findall(original_line)) == 1:
             return pattern.sub(rf"\g<1>{new_ver_digits}", original_line, count=1)
         return None
 
     # 2. Boolean polarity flip
     if rq.dimension == "boolean":
         want_true = rq.operator == Operator.ALLOW
+        if len(re.findall(r"\b(?:true|false)\b", original_line, re.I)) > 1:
+            return None
         # Python True/False
         if re.search(r"\b(True|False)\b", original_line):
             return re.sub(r"\b(True|False)\b", "True" if want_true else "False", original_line, count=1)
@@ -124,6 +136,8 @@ def synthesize_line_replacement(
                 if neg in original_line:
                     return original_line.replace(neg, "允许", 1)
         else:
+            if "可向客户承诺支持" in original_line:
+                return original_line.replace("可向客户承诺支持", "严禁向客户承诺", 1)
             for pos in ("可直接承诺", "允许", "支持"):
                 if pos in original_line:
                     return original_line.replace(pos, "严禁", 1)
@@ -148,15 +162,19 @@ def synthesize_line_replacement(
             updated = re.sub(r"\bbefore\b", "after", updated, count=1)
 
     # Align operator phrasing for Chinese prose when switching <= (within) to >= (at least)
-    if rq.operator in {Operator.GTE, Operator.GT} and tq.operator in {Operator.LTE, Operator.LT}:
-        updated = re.sub(r"(\d+(?:\.\d+)?\s*(?:个?工作日|自然日|天))内", r"至少 \1", updated)
-        updated = updated.replace("<=", ">=")
-    elif rq.operator in {Operator.LTE, Operator.LT} and tq.operator in {Operator.GTE, Operator.GT}:
-        updated = updated.replace(">=", "<=")
+    if rq.operator != tq.operator:
+        before_operator_edit = updated
+        if rq.operator == Operator.GTE and tq.operator == Operator.LTE:
+            updated = re.sub(r"(\d+(?:\.\d+)?\s*(?:个?工作日|自然日|天))内", r"至少 \1", updated)
+            updated = updated.replace("<=", ">=")
+            if "可在到期前提前 至少" in updated:
+                updated = updated.replace("可在到期前提前 至少", "须在到期前至少").replace("随时申请", "申请")
+        elif rq.operator == Operator.LTE and tq.operator == Operator.GTE:
+            updated = updated.replace(">=", "<=")
+        if updated == before_operator_edit:
+            return None
 
     # Align tax / calendar basis markers when present on the line
-    from drift_radar.models import MediumType
-
     if rq.basis and tq.basis and rq.basis != tq.basis:
         if rq.basis == "tax_inclusive":
             updated = updated.replace("不含税", "含税").replace("tax_exclusive", "tax_inclusive")
@@ -171,56 +189,51 @@ def synthesize_line_replacement(
         elif rq.basis == "calendar" and target_inv.source.medium != MediumType.CODE:
             updated = updated.replace("工作日", "自然日").replace(",business_day,", ",calendar,")
 
-    # Compute target numeric literal AFTER basis markers have been aligned
-    new_num_str = _format_target_number(rq, tq, updated)
-
-    # Replace the target numeric literal accurately
-    if new_num_str is not None:
-        raw_num_candidates: list[str] = []
-        # Extract numeric token from target raw_value first
-        for m in re.finditer(r"\d+(?:,\d{3})*(?:\.\d+)?", tq.raw_value):
-            tok = m.group(0)
-            if tok not in raw_num_candidates:
-                raw_num_candidates.append(tok)
-        if tq.value is not None:
-            for c in (_format_num_clean(tq.value), _format_num_clean(tq.value / 100.0)):
-                if c not in raw_num_candidates:
-                    raw_num_candidates.append(c)
-
-        replaced_num = False
-        for old_tok in raw_num_candidates:
-            # Match token not immediately surrounded by digits/word chars
-            pat = re.compile(rf"(?<![0-9A-Za-z_]){re.escape(old_tok)}(?![0-9A-Za-z_])")
-            if pat.search(updated):
-                if old_tok != new_num_str:
-                    updated = pat.sub(new_num_str, updated, count=1)
-                replaced_num = True
-                break
-
-        if not replaced_num and updated == original_line:
-            return None
-
+    updated = _literal_replacement(updated, tq, rq)
     return updated if updated != original_line else None
 
 
 def _find_companion_tax_flag_edit(
     lines: list[str],
     desired_basis: str,
+    symbol: Optional[str],
 ) -> Optional[tuple[int, str, str]]:
-    """Locate a companion `*_TAX_INCLUSIVE = False/True` flag in the same file and return an edit."""
-    want_inc = desired_basis == "tax_inclusive"
+    """Only change a unique boolean belonging to the same fee as the target."""
+    if not symbol:
+        return None
+    stem = re.sub(r"(?:rate|percent|pct)$", "", symbol.lower().replace("_", ""))
+    candidates = []
     for idx, line in enumerate(lines, start=1):
-        low = line.lower()
-        if "tax_inclusive" in low or "taxinclusive" in low:
-            if want_inc and re.search(r"\bFalse\b", line):
-                return idx, line.strip()[:240], re.sub(r"\bFalse\b", "True", line, count=1)
-            if want_inc and re.search(r"\bfalse\b", line):
-                return idx, line.strip()[:240], re.sub(r"\bfalse\b", "true", line, count=1)
-            if not want_inc and re.search(r"\bTrue\b", line):
-                return idx, line.strip()[:240], re.sub(r"\bTrue\b", "False", line, count=1)
-            if not want_inc and re.search(r"\btrue\b", line):
-                return idx, line.strip()[:240], re.sub(r"\btrue\b", "false", line, count=1)
-    return None
+        match = re.search(r"\b(\w+?)_?tax_?inclusive\s*=\s*(true|false)\b", line, re.I)
+        if match and match[1].lower().replace("_", "") == stem:
+            candidates.append((idx, line, match))
+    if len(candidates) != 1:
+        return None
+    idx, line, match = candidates[0]
+    old = match[2]
+    value = str(desired_basis == "tax_inclusive")
+    if old.lower() == value.lower():
+        return None
+    if old.islower():
+        value = value.lower()
+    elif old.isupper():
+        value = value.upper()
+    return idx, line, line[:match.start(2)] + value + line[match.end(2):]
+
+
+def _source_digest(path: Path) -> str:
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def _file_diff(path: str, old: list[str], new: list[str]) -> str:
+    """Emit a complete unified diff, including missing-final-newline markers."""
+    output = []
+    for row in difflib.unified_diff(old, new, fromfile=f"a/{path}", tofile=f"b/{path}"):
+        output.append(row)
+        if not row.endswith("\n"):
+            output.append("\n\\ No newline at end of file\n")
+    return "".join(output)
 
 
 def enrich_findings_with_patches(
@@ -231,10 +244,11 @@ def enrich_findings_with_patches(
 ) -> None:
     """Attach concrete single-line rewrites (including same-file corroborating lines & tax flags) and unified diffs."""
     from drift_radar.engine import _authority_sort_key
-    from drift_radar.models import PatchSuggestion
     from drift_radar.smt_solver import check_conditions_overlap
 
     file_cache: dict[str, list[str]] = {}
+    original_lines: dict[str, list[str]] = {}
+    anchor_digests: dict[str, str] = {}
 
     def _read_lines(rel_path: str) -> Optional[list[str]]:
         if rel_path in file_cache:
@@ -243,9 +257,11 @@ def enrich_findings_with_patches(
         if not full.is_file() or full.suffix.lower() in BINARY_EXTS:
             return None
         try:
-            lines = full.read_text(encoding="utf-8-sig").splitlines()
-        except OSError:
+            text = full.read_bytes().decode("utf-8")
+        except (OSError, UnicodeError):
             return None
+        original_lines[rel_path] = text.splitlines(keepends=True)
+        lines = text.removeprefix("\ufeff").splitlines()
         file_cache[rel_path] = lines
         return lines
 
@@ -271,7 +287,6 @@ def enrich_findings_with_patches(
         if f.conflict_type == ConflictType.INVARIANT_VIOLATION:
             continue
         candidates = ranked_by_key.get((f.concept_key, f.left.scope), [])
-        finding_diffs: list[str] = []
         extra_suggestions: list[PatchSuggestion] = []
         seen_target_lines: set[tuple[str, int]] = set()
 
@@ -281,53 +296,83 @@ def enrich_findings_with_patches(
             elif ps.target_path == f.left.source.path and ps.line_start == f.left.source.line_start:
                 target_inv = f.left
             else:
-                target_inv = f.right
+                continue
 
-            # Pick the highest-authority invariant overlapping target_inv's cohort
-            ref_inv = f.left
-            for cand in candidates:
-                if check_conditions_overlap(cand.conditions, target_inv.conditions).overlaps:
-                    ref_inv = cand
+            # Overlap is enough to report a conflict, not to rewrite an entire
+            # cohort. Reject narrower rules and equally ranked disagreements.
+            overlapping = (
+                inv for inv in candidates
+                if check_conditions_overlap(inv.conditions, target_inv.conditions).overlaps
+            )
+            ref_inv = next(overlapping, None)
+            if ref_inv is None:
+                continue
+            if not set(ref_inv.condition_signature()).issubset(target_inv.condition_signature()):
+                ps.proposed_action = "基线只覆盖部分适用人群，请先拆分规则再复核。"
+                continue
+            ref_rank = _authority_sort_key(ref_inv, authority)
+            ref_value = ref_inv.quantity.model_dump(exclude={"raw_value"})
+            tied = False
+            for candidate in overlapping:
+                if _authority_sort_key(candidate, authority) != ref_rank:
                     break
-
-            # Never emit a patch that rewrites the authoritative anchor toward a drifting file
+                if candidate.quantity.model_dump(exclude={"raw_value"}) != ref_value:
+                    tied = True
+                    break
+            if tied:
+                ps.proposed_action = "同级基线有不同口径，请先确认权威来源。"
+                continue
             if target_inv.source.location_label == ref_inv.source.location_label:
+                continue
+            if (
+                target_inv.quantity.dimension == "currency"
+                and target_inv.quantity.canonical_unit != ref_inv.quantity.canonical_unit
+            ):
+                ps.proposed_action = "币种不同，请人工确认换算依据。"
                 continue
 
             lines = _read_lines(ps.target_path)
             if not lines or ps.line_start > len(lines):
                 continue
+            # Do not partially convert a date window if its companion bound has no
+            # calendar semantics (e.g. a JSON Schema maximum beside a prompt).
+            siblings = [
+                inv for inv in invs_by_file_concept[(ps.target_path, f.concept_key)]
+                if inv.scope == target_inv.scope and inv.condition_signature() == target_inv.condition_signature()
+            ]
+            if any(
+                inv.source.line_start > len(lines)
+                or not _calendar_edit_possible(lines[inv.source.line_start - 1], inv, ref_inv)
+                for inv in siblings
+            ):
+                ps.proposed_action = "请人工确认工作日历和时长单位，不能用近似天数替换。"
+                continue
+            anchor_path = ref_inv.source.path
+            if anchor_path not in anchor_digests:
+                try:
+                    anchor_digests[anchor_path] = _source_digest(root_dir / anchor_path)
+                except OSError:
+                    continue
+            anchor_digest = anchor_digests[anchor_path]
             orig_line = lines[ps.line_start - 1]
             rewritten = synthesize_line_replacement(orig_line, target_inv, ref_inv, f.conflict_type)
             if rewritten is not None and rewritten != orig_line:
                 ps.suggested_value = ref_inv.quantity.display_compact()
                 ps.replacement_line = rewritten
+                ps.current_excerpt = orig_line
+                ps.anchor_path = anchor_path
+                ps.anchor_digest = anchor_digest
                 ps.auto_applicable = True
                 seen_target_lines.add((ps.target_path, ps.line_start))
 
-                new_lines = list(lines)
-                new_lines[ps.line_start - 1] = rewritten
-                diff_text = "\n".join(
-                    difflib.unified_diff(
-                        lines,
-                        new_lines,
-                        fromfile=f"a/{ps.target_path}",
-                        tofile=f"b/{ps.target_path}",
-                        n=2,
-                        lineterm="",
-                    )
-                )
-                ps.unified_diff = diff_text
-                if diff_text:
-                    finding_diffs.append(diff_text)
+            elif target_inv.quantity != ref_inv.quantity:
+                ps.proposed_action = "无法唯一确定要替换的值或边界，请对照原文复核。"
 
             # Also synchronize corroborating lines in the same file (Pydantic Field, Zod, guard, Tool Schema)
-            for sib in invs_by_file_concept.get((ps.target_path, f.concept_key), []):
+            for sib in siblings:
                 if sib.source.line_start == ps.line_start:
                     continue
                 if (ps.target_path, sib.source.line_start) in seen_target_lines:
-                    continue
-                if sib.condition_signature() != target_inv.condition_signature():
                     continue
                 if sib.source.line_start > len(lines):
                     continue
@@ -340,7 +385,9 @@ def enrich_findings_with_patches(
                             target_path=ps.target_path,
                             line_start=sib.source.line_start,
                             medium=sib.source.medium,
-                            current_excerpt=sib_orig.strip()[:240],
+                            current_excerpt=sib_orig,
+                            anchor_path=anchor_path,
+                            anchor_digest=anchor_digest,
                             proposed_action=f"同步更新同文件佐证约束 {ps.target_path}:{sib.source.line_start} 至 {ref_inv.quantity.display_compact()}。",
                             suggested_value=ref_inv.quantity.display_compact(),
                             replacement_line=sib_new,
@@ -353,7 +400,7 @@ def enrich_findings_with_patches(
                 f.conflict_type == ConflictType.UNIT_BASIS_CONFLICT
                 and ref_inv.quantity.basis in {"tax_inclusive", "tax_exclusive"}
             ):
-                flag_edit = _find_companion_tax_flag_edit(lines, ref_inv.quantity.basis)
+                flag_edit = _find_companion_tax_flag_edit(lines, ref_inv.quantity.basis, target_inv.source.symbol)
                 if flag_edit is not None:
                     flno, f_excerpt, f_new = flag_edit
                     if (ps.target_path, flno) not in seen_target_lines:
@@ -364,6 +411,8 @@ def enrich_findings_with_patches(
                                 line_start=flno,
                                 medium=ps.medium,
                                 current_excerpt=f_excerpt,
+                                anchor_path=anchor_path,
+                                anchor_digest=anchor_digest,
                                 proposed_action=f"同步切换伴生税基标志 {ps.target_path}:{flno} 为 {ref_inv.quantity.basis}。",
                                 suggested_value=ref_inv.quantity.display_compact(),
                                 replacement_line=f_new,
@@ -373,56 +422,39 @@ def enrich_findings_with_patches(
 
         if extra_suggestions:
             f.patch_suggestions.extend(extra_suggestions)
-        if finding_diffs:
-            f.unified_diff = "\n".join(finding_diffs)
-
-
-def _rank_finding_for_patch(f: ContradictionFinding) -> tuple[int, int]:
-    """Prioritize findings directly anchored to the canonical reference over secondary pairs."""
-    is_canonical = bool(f.canonical_reference and f.left.source.location_label in f.canonical_reference)
-    return (0 if is_canonical else 1, 0)
-
-
-def build_combined_unified_diff(report: ScanReport, root_dir: Optional[Path] = None) -> str:
-    """Aggregate all auto-applicable edits per file into one clean `git apply`-ready diff."""
-    base_dir = Path(root_dir or report.project_root).resolve()
-    edits_by_file: dict[str, dict[int, str]] = defaultdict(dict)
-
-    ordered_findings = sorted(report.findings, key=_rank_finding_for_patch)
-    for finding in ordered_findings:
+    # A table row may hold several concepts. Two distinct one-line rewrites
+    # would each revert the other. Neither should appear as an actionable edit.
+    alternatives = defaultdict(set)
+    for finding in findings:
+        for ps in finding.patch_suggestions:
+            if ps.auto_applicable:
+                alternatives[ps.target_path, ps.line_start].add(ps.replacement_line)
+    for finding in findings:
+        previews: dict[str, list[str]] = {}
         for ps in finding.patch_suggestions:
             if not ps.auto_applicable or ps.replacement_line is None:
                 continue
-            edits_by_file[ps.target_path].setdefault(ps.line_start, ps.replacement_line)
+            if len(alternatives[ps.target_path, ps.line_start]) > 1:
+                ps.auto_applicable = False
+                ps.replacement_line = ps.unified_diff = None
+                ps.proposed_action = "同一行涉及不同改法，请合并复核。"
+                continue
+            old = original_lines[ps.target_path]
+            new = old.copy()
+            i = ps.line_start - 1
+            new[i] = new[i].replace(ps.current_excerpt, ps.replacement_line, 1)
+            ps.unified_diff = _file_diff(ps.target_path, old, new)
+            if ps.target_path not in previews:
+                previews[ps.target_path] = old.copy()
+            previews[ps.target_path][i] = new[i]
+        finding.unified_diff = "".join(
+            _file_diff(path, original_lines[path], lines) for path, lines in previews.items()
+        ) or None
 
-    diff_blocks: list[str] = []
-    for rel_path, line_edits in sorted(edits_by_file.items()):
-        full = base_dir / rel_path
-        if not full.is_file() or full.suffix.lower() in BINARY_EXTS:
-            continue
-        old_lines = full.read_text(encoding="utf-8-sig").splitlines()
-        new_lines = list(old_lines)
-        changed = False
-        for lno, repl in sorted(line_edits.items()):
-            if 1 <= lno <= len(new_lines) and new_lines[lno - 1] != repl:
-                new_lines[lno - 1] = repl
-                changed = True
-        if not changed:
-            continue
-        block = "\n".join(
-            difflib.unified_diff(
-                old_lines,
-                new_lines,
-                fromfile=f"a/{rel_path}",
-                tofile=f"b/{rel_path}",
-                n=3,
-                lineterm="",
-            )
-        )
-        if block:
-            diff_blocks.append(block)
 
-    return ("\n".join(diff_blocks) + "\n") if diff_blocks else ""
+def build_combined_unified_diff(report: ScanReport, root_dir: Optional[Path] = None) -> str:
+    """Export exactly the same preflighted changes as a dry-run."""
+    return apply_report_patches(report, root_dir=root_dir, dry_run=True).unified_diff
 
 
 def write_patch_file(report: ScanReport, out_path: Path, root_dir: Optional[Path] = None) -> tuple[Path, str]:
@@ -460,71 +492,68 @@ def apply_report_patches(
 ) -> PatchApplyResult:
     """Safely apply auto-generated alignment edits with provenance verification & atomic writes."""
     base_dir = Path(root_dir or report.project_root).resolve()
-    edits_by_file: dict[str, dict[int, tuple[str, str]]] = defaultdict(dict)
-
-    ordered_findings = sorted(report.findings, key=_rank_finding_for_patch)
-    for finding in ordered_findings:
+    result = PatchApplyResult(dry_run=dry_run)
+    # A line may be suggested by several pairs. Only matching rewrites with the
+    # same original text are safe. Validate all anchors before the first write.
+    edits_by_file: dict[str, dict[int, list[PatchSuggestion]]] = defaultdict(lambda: defaultdict(list))
+    anchor_digests: dict[str, Optional[str]] = {}
+    for finding in report.findings:
         for ps in finding.patch_suggestions:
             if not ps.auto_applicable or ps.replacement_line is None:
                 continue
-            edits_by_file[ps.target_path].setdefault(
-                ps.line_start, (ps.current_excerpt, ps.replacement_line)
-            )
+            edits_by_file[ps.target_path][ps.line_start].append(ps)
+            if ps.anchor_path and ps.anchor_path not in anchor_digests:
+                anchor = (base_dir / ps.anchor_path).resolve()
+                try:
+                    anchor_digests[ps.anchor_path] = _source_digest(anchor) if anchor.is_relative_to(base_dir) else None
+                except OSError:
+                    anchor_digests[ps.anchor_path] = None
 
-    result = PatchApplyResult(dry_run=dry_run)
     diff_blocks: list[str] = []
-
     for rel_path, line_edits in sorted(edits_by_file.items()):
-        full = base_dir / rel_path
-        if not full.is_file() or full.suffix.lower() in BINARY_EXTS:
+        full = (base_dir / rel_path).resolve()
+        if not full.is_relative_to(base_dir) or not full.is_file() or full.suffix.lower() in BINARY_EXTS:
             result.edits_skipped += len(line_edits)
-            result.skipped_reasons.append(f"{rel_path}: 文件不存在或为二进制介质")
+            result.skipped_reasons.append(f"{rel_path}: 文件缺失、越界或为二进制介质")
             continue
 
-        raw_bytes = full.read_bytes()
-        newline = "\r\n" if b"\r\n" in raw_bytes else "\n"
-        had_trailing_nl = raw_bytes.endswith((b"\n", b"\r"))
-        text = raw_bytes.decode("utf-8-sig")
-        old_lines = text.splitlines()
-        new_lines = list(old_lines)
-        file_changed = False
-
-        for lno, (expected_excerpt, repl) in sorted(line_edits.items()):
+        try:
+            text = full.read_bytes().decode("utf-8")
+        except (OSError, UnicodeError):
+            result.edits_skipped += len(line_edits)
+            result.skipped_reasons.append(f"{rel_path}: 无法读取 UTF-8 原文")
+            continue
+        old_lines = text.splitlines(keepends=True)
+        new_lines = old_lines.copy()
+        for lno, suggestions in sorted(line_edits.items()):
+            ps = suggestions[0]
+            reason = ""
             if not (1 <= lno <= len(old_lines)):
+                reason = "行号越界"
+            elif any((other.current_excerpt, other.replacement_line) != (ps.current_excerpt, ps.replacement_line)
+                     for other in suggestions[1:]):
+                reason = "同一行存在不同改法，请人工确认"
+            elif any(not item.anchor_path or not item.anchor_digest or
+                     anchor_digests[item.anchor_path] != item.anchor_digest for item in suggestions):
+                reason = "基线已变动或缺少校验信息，请重新扫描"
+            else:
+                raw = old_lines[lno - 1]
+                line = raw.rstrip("\r\n")
+                bom = "\ufeff" if lno == 1 and line.startswith("\ufeff") else ""
+                if line != bom + ps.current_excerpt:
+                    reason = "源行已变动，请重新扫描"
+                elif ps.current_excerpt != ps.replacement_line:
+                    new_lines[lno - 1] = bom + ps.replacement_line + raw[len(line):]
+                    result.edits_applied += 1
+            if reason:
                 result.edits_skipped += 1
-                result.skipped_reasons.append(f"{rel_path}:{lno}: 行号越界")
-                continue
-            cur = old_lines[lno - 1]
-            # Verify file line hasn't drifted since scan
-            if expected_excerpt and expected_excerpt.strip()[:24] not in cur.strip():
-                result.edits_skipped += 1
-                result.skipped_reasons.append(f"{rel_path}:{lno}: 源行已变动，跳过防误改")
-                continue
-            if cur != repl:
-                new_lines[lno - 1] = repl
-                file_changed = True
-                result.edits_applied += 1
+                result.skipped_reasons.append(f"{rel_path}:{lno}: {reason}")
 
-        if not file_changed:
-            continue
+        if old_lines != new_lines:
+            diff_blocks.append(_file_diff(rel_path, old_lines, new_lines))
+            result.files_modified.append(rel_path)
+            if not dry_run:
+                _atomic_write_text(full, "".join(new_lines))
 
-        block = "\n".join(
-            difflib.unified_diff(
-                old_lines,
-                new_lines,
-                fromfile=f"a/{rel_path}",
-                tofile=f"b/{rel_path}",
-                n=3,
-                lineterm="",
-            )
-        )
-        if block:
-            diff_blocks.append(block)
-
-        result.files_modified.append(rel_path)
-        if not dry_run:
-            out_text = "\n".join(new_lines) + ("\n" if had_trailing_nl else "")
-            _atomic_write_text(full, out_text, newline=newline)
-
-    result.unified_diff = ("\n".join(diff_blocks) + "\n") if diff_blocks else ""
+    result.unified_diff = "".join(diff_blocks)
     return result

@@ -24,9 +24,9 @@ def build_invariants_manifest(
     for inv in report.invariants:
         by_concept[(inv.concept_key, inv.scope)].append(inv)
 
-    findings_by_concept: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    findings_by_concept: dict[tuple[str, str], list[dict[str, Any]]] = defaultdict(list)
     for f in report.findings:
-        findings_by_concept[f.concept_key].append(
+        findings_by_concept[(f.concept_key, f.left.scope)].append(
             {
                 "finding_id": f.id,
                 "conflict_type": f.conflict_type.value,
@@ -46,8 +46,9 @@ def build_invariants_manifest(
         anchor = ranked[0]
         spec = reg.get(concept_key)
 
+        conflicts = findings_by_concept.get((concept_key, scope), [])
         witness_vals: list[float] = []
-        for item in findings_by_concept.get(concept_key, []):
+        for item in conflicts:
             wv = item.get("witness_value")
             if isinstance(wv, (int, float)) and float(wv) not in witness_vals:
                 witness_vals.append(float(wv))
@@ -94,7 +95,7 @@ def build_invariants_manifest(
                 "yaml_keys": list(spec.yaml_keys) if spec else [],
                 "witness_values": witness_vals,
                 "other_sources": other_sources,
-                "conflicts": findings_by_concept.get(concept_key, []),
+                "conflicts": conflicts,
             }
         )
 

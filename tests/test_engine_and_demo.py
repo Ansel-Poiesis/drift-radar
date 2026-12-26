@@ -146,6 +146,10 @@ class TestEngineAndDemo(unittest.TestCase):
             self.assertIn("support_agent_prompt.yaml", html_text)
             self.assertIn("pricing_table.csv", html_text)
             self.assertIn("tabular-nums", html_text)
+            self.assertIn('href="#evidence"', html_text)
+            self.assertEqual(html_text.count('id="evidence"'), 1)
+            for label in ("不变量数", "声明版本", "生效日期"):
+                self.assertEqual(html_text.count(f'data-label="{label}"'), len(report.artifacts))
             self.assertEqual(html_text, render_html_report(report))
 
     def test_cli_scan_and_fail_on_gate(self) -> None:

@@ -277,7 +277,7 @@ class TestV2Engine(unittest.TestCase):
             subprocess.run(["git", "config", "user.email", "ci@test.local"], cwd=root, check=True)
             subprocess.run(["git", "config", "user.name", "CI"], cwd=root, check=True)
             subprocess.run(["git", "add", "."], cwd=root, check=True)
-            subprocess.run(["git", "commit", "-m", "init"], cwd=root, check=True, capture_output=True)
+            subprocess.run(["git", "-c", "commit.gpgsign=false", "commit", "-m", "init"], cwd=root, check=True, capture_output=True)
 
             report = DriftCompiler().scan(root)
             patch_path = root / "alignment.diff"

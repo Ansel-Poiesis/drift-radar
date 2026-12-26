@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 from typing import Optional
 
+from drift_radar.conditions import without_amount_guard
 from drift_radar.models import NormalizedQuantity, Operator
 
 # Negative patterns MUST be tested before positive patterns to avoid substring false matches.
@@ -174,6 +175,11 @@ def infer_unit_from_identifier(ident: str, comment: str, dimension: str) -> str:
             return "小时"
         if re.search(r"(?:_years?\b|_yrs?\b|years?|(?<!首)(?<!每)年)", ctx) and "年度" not in comment:
             return "年"
+        if (
+            re.search(r"(?:timeout|ttl|interval|delay)", low_id)
+            and not re.search(r"(?:days?|天|日)", ctx)
+        ):
+            return "秒"
         return "自然日"
 
     if dimension == "currency":
@@ -261,10 +267,18 @@ def normalize_operator(text: str, default: Operator = Operator.EQ) -> Operator:
         return Operator.NEQ
     if "==" in lowered:
         return Operator.EQ
-
-    if any(k in lowered for k in ("不超过", "不大于", "至多", "最多", "以内", "内（含）", "内(", "上限", "最高", "at most", "up to", "within")):
+    without_tags = re.sub(r"</?[^\W\d][^<>]*>", "", lowered)
+    strict = re.search(r"(?<![-=<>!])([<>])\s*(?:(?:us|hk)?[$¥￥€£]\s*)?\d", without_tags)
+    if strict:
+        return symbolic_map[strict.group(1)]
+    if re.search(r"小于等于|不(?:得|应)?(?:高于|超过|大于)", lowered):
         return Operator.LTE
-    if any(k in lowered for k in ("不少于", "不低于", "至少", "最少", "下限", "最低", "at least", "no less than")):
+    if re.search(r"大于等于|不(?:得|应)?(?:小于|低于|少于)", lowered):
+        return Operator.GTE
+
+    if any(k in lowered for k in ("至多", "最多", "以内", "内（含）", "内(", "上限", "最高", "at most", "up to", "within")):
+        return Operator.LTE
+    if any(k in lowered for k in ("至少", "最少", "下限", "最低", "at least", "no less than")):
         return Operator.GTE
     if any(k in lowered for k in ("小于", "低于", "少于", "less than", "under")):
         return Operator.LT
@@ -299,21 +313,21 @@ def normalize_duration(
         canonical_unit = "second"
         basis = "calendar"
         norm_val = round(num / 1000.0, 6)
-        comparable = round(num / 86_400_000.0, 9)
+        comparable = round(num / 86_400_000.0, 12)
     elif any(k in u for k in ("秒", "second")) or u in {"s", "sec", "secs"}:
         canonical_unit = "second"
         basis = "calendar"
         norm_val = round(num, 6)
-        comparable = round(num / 86_400.0, 9)
+        comparable = round(num / 86_400.0, 12)
     elif any(k in u for k in ("分钟", "minute")) or u in {"min", "mins"}:
         canonical_unit = "minute"
         basis = "calendar"
         norm_val = round(num, 6)
-        comparable = round(num / 1440.0, 9)
+        comparable = round(num / 1440.0, 12)
     elif any(k in u for k in ("小时", "hour")) or u in {"h", "hr", "hrs"}:
         canonical_unit = "calendar_day"
         basis = "calendar"
-        norm_val = round(num / 24.0, 6)
+        norm_val = round(num / 24.0, 12)
         comparable = norm_val
     elif any(k in u for k in ("年", "year")) or u in {"yr", "yrs"}:
         canonical_unit = "calendar_day"
@@ -498,6 +512,21 @@ def _local_operator_segment(text: str, start: int, end: int) -> str:
     return text[left_comma + 1 : right_comma].strip()
 
 
+def _first_currency(text: str) -> Optional[re.Match[str]]:
+    """Find a number with an explicit currency prefix or suffix. 分钟 is time, not cents."""
+    for match in re.finditer(
+        r"(?P<prefix>US\$|HK\$|CN¥|¥|￥|\$|€|£|RMB\b|CNY\b|USD\b|EUR\b|GBP\b|HKD\b|JPY\b)?\s*"
+        r"(?P<num>\d+(?:,\d{3})*(?:\.\d+)?)\s*"
+        r"(?P<unit>万元|万|千元|元|人民币|美元|美金|欧元|英镑|港币|港元|日元|分(?!钟)|"
+        r"CNY\b|RMB\b|USD\b|EUR\b|GBP\b|HKD\b|JPY\b|k\b)?",
+        text,
+        re.IGNORECASE,
+    ):
+        if match.group("prefix") or match.group("unit"):
+            return match
+    return None
+
+
 def extract_quantity_from_clause(
     clause: str,
     dimension: str,
@@ -562,13 +591,20 @@ def extract_quantity_from_clause(
         )
 
     if dimension == "currency":
+        main_clause = without_amount_guard(cleaned_no_gloss)
+        matched_curr = _first_currency(main_clause)
+        if matched_curr is None and main_clause != cleaned_no_gloss:
+            # A numeric delivery time after the guard is not a second monetary amount.
+            matched_curr = _first_currency(cleaned_no_gloss)
+        else:
+            cleaned_no_gloss = main_clause
         # Check closed currency ranges first (e.g. "1000~5000 元", "$500-$2,000", "between $500 and $2,000")
         for cr in re.finditer(
             r"(?<!\d[-/])(?:between\s+)?(?P<p1>US\$|HK\$|CN¥|¥|￥|\$|€|£|RMB\b|CNY\b|USD\b|EUR\b|GBP\b|HKD\b|JPY\b)?\s*"
             r"(?P<lo>\d+(?:,\d{3})*(?:\.\d+)?)\s*(?P<u1>万元|万|千元|k\b)?\s*(?:~|～|[-—–]|至|到|\band\b)\s*"
             r"(?P<p2>US\$|HK\$|CN¥|¥|￥|\$|€|£|RMB\b|CNY\b|USD\b|EUR\b|GBP\b|HKD\b|JPY\b)?\s*"
             r"(?P<hi>\d+(?:,\d{3})*(?:\.\d+)?)\s*"
-            r"(?P<u2>万元|万|千元|元|人民币|美元|美金|欧元|英镑|港币|港元|日元|分|"
+            r"(?P<u2>万元|万|千元|元|人民币|美元|美金|欧元|英镑|港币|港元|日元|分(?!钟)|"
             r"CNY\b|RMB\b|USD\b|EUR\b|GBP\b|HKD\b|JPY\b|k\b)?",
             cleaned_no_gloss,
             re.IGNORECASE,
@@ -581,7 +617,7 @@ def extract_quantity_from_clause(
                 continue
             eff_u2 = (cr.group("u2") or cr.group("p2") or cr.group("p1") or "元").strip()
             eff_u1 = (cr.group("u1") or eff_u2).strip()
-            ctx_c = f"{cr.group('p1') or ''} {cr.group('p2') or ''} {eff_u2} {cleaned}"
+            ctx_c = f"{cr.group('p1') or ''} {cr.group('p2') or ''} {eff_u2} {cleaned_no_gloss}"
             q_lo = normalize_currency(lo_n, eff_u1, operator=Operator.BETWEEN, context_text=ctx_c)
             q_hi = normalize_currency(hi_n, eff_u2, operator=Operator.BETWEEN, context_text=ctx_c)
             if (q_lo.value or 0.0) < (q_hi.value or 0.0):
@@ -594,19 +630,6 @@ def extract_quantity_from_clause(
                     }
                 )
 
-        # Match explicit prefix symbol ($500, US$1,000, €200, £150, HK$500, ¥2000) or suffix unit (2000 元, 500 USD)
-        matched_curr = None
-        for cand in re.finditer(
-            r"(?P<prefix>US\$|HK\$|CN¥|¥|￥|\$|€|£|RMB\b|CNY\b|USD\b|EUR\b|GBP\b|HKD\b|JPY\b)?\s*"
-            r"(?P<num>\d+(?:,\d{3})*(?:\.\d+)?)\s*"
-            r"(?P<unit>万元|万|千元|元|人民币|美元|美金|欧元|英镑|港币|港元|日元|分|"
-            r"CNY\b|RMB\b|USD\b|EUR\b|GBP\b|HKD\b|JPY\b|k\b)?",
-            cleaned_no_gloss,
-            re.IGNORECASE,
-        ):
-            if cand.group("prefix") or cand.group("unit"):
-                matched_curr = cand
-                break
         if matched_curr is None:
             return None
         op_seg = _local_operator_segment(cleaned_no_gloss, matched_curr.start(), matched_curr.end())
@@ -618,7 +641,7 @@ def extract_quantity_from_clause(
             matched_curr.group("num"),
             eff_unit,
             operator=op,
-            context_text=f"{prefix} {unit} {cleaned}",
+            context_text=f"{prefix} {unit} {cleaned_no_gloss}",
             raw_value=matched_curr.group(0).strip(),
         )
 
@@ -644,7 +667,7 @@ def extract_quantity_from_clause(
                     }
                 )
 
-        m = re.search(r"(\d+(?:\.\d+)?)\s*(%|百分比|percent|pct)", cleaned_no_gloss, re.IGNORECASE)
+        m = re.search(r"(?<![%A-Za-z0-9_.])(\d+(?:\.\d+)?)\s*(%|百分比|percent|pct)", cleaned_no_gloss, re.IGNORECASE)
         if m:
             op_seg = _local_operator_segment(cleaned_no_gloss, m.start(), m.end())
             op = normalize_operator(op_seg, default=default_operator)
@@ -655,8 +678,14 @@ def extract_quantity_from_clause(
                 context_text=cleaned,
                 raw_value=m.group(0).strip(),
             )
-        m_dec = re.search(r"\b(0\.\d+)\b", cleaned_no_gloss)
-        if m_dec:
+        for m_dec in re.finditer(r"(?<![A-Za-z0-9_.\-])(0\.\d+)(?![.\d])", cleaned_no_gloss):
+            # Ignore semantic versions like "v0.7", "版本 0.7", "OPERATIONS-0.7", or leading "0.7 的/增加/发布..."
+            prefix_ctx = cleaned_no_gloss[max(0, m_dec.start() - 12) : m_dec.start()]
+            suffix_ctx = cleaned_no_gloss[m_dec.end() : m_dec.end() + 12]
+            if re.search(r"(?:^|[\s/(\[（])(?:v|ver|version|版本|release)\s*$", prefix_ctx, re.IGNORECASE):
+                continue
+            if m_dec.start() == 0 and re.match(r"^\s*(?:的|版|增加|新增|发布|支持|修复|重构|升级)", suffix_ctx):
+                continue
             op_seg = _local_operator_segment(cleaned_no_gloss, m_dec.start(), m_dec.end())
             op = normalize_operator(op_seg, default=default_operator)
             return normalize_rate(

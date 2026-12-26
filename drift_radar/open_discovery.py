@@ -201,7 +201,6 @@ EN_SYNONYM_MAP: dict[str, str] = {
     "offset": "deduction",
     "expire": "timeout",
     "expiry": "timeout",
-    "ttl": "timeout",
     "pwd": "password",
     "passwd": "password",
     "len": "length",
@@ -228,7 +227,15 @@ _BUSINESS_SUFFIX_HINTS = (
     "hours",
     "hour",
     "minutes",
+    "minute",
     "mins",
+    "seconds",
+    "second",
+    "secs",
+    "sec",
+    "ms",
+    "interval",
+    "delay",
     "timeout",
     "ttl",
     "period",
@@ -240,6 +247,9 @@ _BUSINESS_SUFFIX_HINTS = (
     "usd",
     "amount",
     "threshold",
+    "score",
+    "alpha",
+    "weight",
     "price",
     "fee",
     "bonus",
@@ -266,6 +276,83 @@ _BUSINESS_SUFFIX_HINTS = (
     "trial",
     "login",
     "password",
+)
+
+# Technical/markup/benchmark words that must NOT become spurious open-domain business concepts in prose docs
+_DOC_PROSE_NOISE_TOKENS: frozenset[str] = frozenset({
+    "api", "docs", "doc", "json", "yaml", "yml", "md", "markdown", "http", "https", "url",
+    "html", "img", "src", "alt", "href", "width", "height", "svg", "png", "jpg", "jpeg",
+    "webp", "css", "js", "ts", "tsx", "py", "mcp", "cli", "fast", "fastapi", "view2",
+    "webview2", "web", "p50", "p95", "p99", "sha256", "audit", "task", "tasks", "test",
+    "tests", "passed", "failed", "badge", "badges", "logo", "style", "color", "white",
+    "dark", "light", "paper", "preview", "assets", "github", "releases", "latest",
+    "download", "windows", "linux", "macos", "file", "files", "line", "lines", "item",
+    "items", "chunk", "chunks", "operations", "readme", "agents", "changelog", "local",
+    "host", "server", "client", "worker", "desktop", "agent", "model", "prompt", "token",
+    "tokens", "mode", "flag", "flags", "check", "checks", "status", "error", "level",
+    "met", "ok", "utf", "utf8", "pdf", "csv", "txt", "mib", "gib", "mb", "gb", "kb",
+    "ms", "v1", "v2", "v3", "v4", "vf", "gpu", "cuda", "cudnn", "float16", "int8",
+    "foil", "foilpage", "atlas", "citeflow", "atelier", "workbench", "chromium", "headless",
+    "supplement", "semantic", "support", "not", "assessed", "citation", "compact", "ingest",
+    "true", "false", "none", "null", "for", "the", "with", "from", "into", "that", "this",
+    "product", "app", "ui", "ux", "dom", "css", "svg", "env", "git", "pr", "ci", "cd",
+})
+
+# Generic single-stem engineering identifiers that must not collide across unrelated code modules
+_GENERIC_SOLO_CODE_TOKENS: frozenset[str] = frozenset({
+    "timeout", "ttl", "attempt", "interval", "delay", "quota", "length",
+    "count", "score", "weight", "alpha", "ratio", "threshold",
+})
+
+_CURRENCY_IDENT_HINTS = (
+    "cny", "rmb", "usd", "eur", "gbp", "hkd", "jpy", "yuan", "amount", "price", "fee",
+    "shipping", "withdraw", "bonus", "credit", "loan", "refund", "payout", "reimburse",
+    "cost", "budget", "salary", "pay", "yuan",
+)
+
+_DIMENSIONLESS_SCORE_HINTS = (
+    "threshold", "score", "alpha", "beta", "gamma", "weight", "epsilon",
+    "temperature", "prob", "confidence", "similarity", "abstain", "rerank",
+)
+
+_HTML_TAG_RE = re.compile(r"<[^>]+>")
+_URL_RE = re.compile(r"https?://\S+", re.IGNORECASE)
+_MD_LINK_RE = re.compile(r"\[([^\]]+)\]\([^)]+\)")
+_INLINE_CODE_RE = re.compile(r"`[^`]+`")
+_PURE_HTML_LINE_RE = re.compile(r"^\s*</?(?:img|a|p|div|span|br|hr|table|tr|td|th|picture|source|figure)\b", re.IGNORECASE)
+
+_DOC_POLICY_SIGNAL_RE = re.compile(
+    r"(?:不得|必须|上限|下限|门槛|限额|阈值|配额|最多|至少|不超过|不低于|扣款|退款|报销|"
+    r"免运费|运费|违约金|试用期|质保期|保修期|审批|锁定|保留|费率|利率|税率|折扣|佣金|提现|起送|"
+    r"at\s+most|at\s+least|must|policy|threshold|limit|quota|cap|maximum|minimum)",
+    re.IGNORECASE,
+)
+
+_DOC_ENGINEERING_LOG_NOISE_RE = re.compile(
+    r"(?:SHA256|WebView2|Headless|Chromium|pytest|unittest|自动测试通过|变更文件|安装目录|备份并同步|"
+    r"历史任务|正式\s*VF|VF\s*组|合成镜头|千镜|复用配置|同配置\s*\d+\s*次|重开|次切片|非空白字符|"
+    r"扫描前\s*\d+|img\.shields\.io|for-the-badge|Level\s*\d+\s*徽章|徽章|字体缩放|字号|像素宽|契约一致)",
+    re.IGNORECASE,
+)
+
+_DOC_CHANGE_STAT_PCT_RE = re.compile(
+    r"(?:[+\-−－]\s*\d+(?:\.\d+)?\s*%|(?:瘦身|释放|压至|压缩|减少|降低|提升|提速|加速|增长|下降).{0,16}\d+(?:\.\d+)?\s*%)",
+    re.IGNORECASE,
+)
+
+_DOC_EXAMPLE_NUM_RE = re.compile(r"(?:例如|比如|举例|示例|e\.g\.)\s*[:：]?\s*\d", re.IGNORECASE)
+
+_DOC_COUNT_NOISE_OBJ_RE = re.compile(
+    r"\d+(?:,\d{3})*\s*(?:项自动测试|项测试|个测试|passed|tests?|tasks?|条历史任务|条任务|"
+    r"条记录|个变更文件|个文件|个资源文件|个正式|个镜头|次重开|次切片|个主题|个可用设备|个非空白字符|个字符|列)",
+    re.IGNORECASE,
+)
+
+_DOC_SEMVER_RE = re.compile(
+    r"(?:^|[\s/(\[（\-])(?:v|ver|version|版本|OPERATIONS\-)\s*\d+(?:\.\d+){1,3}\b|"
+    r"\b\d+\.\d+\.\d+\b|"
+    r"^\s*0\.\d+\s*(?:的|版|增加|新增|发布|支持|修复|重构|升级)",
+    re.IGNORECASE,
 )
 
 
@@ -299,7 +386,7 @@ def _tokenize_identifier(ident: str) -> frozenset[str]:
     return frozenset(stems)
 
 
-def _tokenize_prose(text: str) -> tuple[frozenset[str], str]:
+def _tokenize_prose(text: str, *, filter_doc_noise: bool = False) -> tuple[frozenset[str], str]:
     stems: set[str] = set()
     matched_zh: list[str] = []
     for zh, en_tuple in ZH_TO_EN_STEMS:
@@ -307,9 +394,17 @@ def _tokenize_prose(text: str) -> tuple[frozenset[str], str]:
             stems.update(en_tuple)
             matched_zh.append(zh)
     for word in re.findall(r"[A-Za-z][A-Za-z0-9_]{2,}", text):
-        stems.update(_tokenize_identifier(word))
+        toks = _tokenize_identifier(word)
+        if filter_doc_noise:
+            toks = frozenset(t for t in toks if t not in _DOC_PROSE_NOISE_TOKENS)
+        stems.update(toks)
     label = matched_zh[0] if matched_zh else ""
     return frozenset(stems), label
+
+
+def _has_token(snake: str, *candidates: str) -> bool:
+    parts = set(re.split(r"[^a-z0-9]+", snake.lower()))
+    return any(c in parts for c in candidates)
 
 
 def _infer_dimension_and_quantity(
@@ -318,22 +413,35 @@ def _infer_dimension_and_quantity(
     comment: str,
 ) -> tuple[Optional[str], Optional[NormalizedQuantity]]:
     snake = _camel_to_snake(ident)
-    ctx = f"{snake} {comment}".lower()
+    low = snake.lower()
+    ctx = f"{low} {comment}".lower()
 
     if isinstance(val, bool):
         return "boolean", normalize_boolean(val, context_text=ctx)
 
     inferred_op = Operator.EQ
-    if snake.startswith(("max_", "upper_")) or snake.endswith(("_limit", "_cap", "_max")):
+    stripped_low = low.lstrip("_")
+    if stripped_low.startswith(("max_", "upper_")) or stripped_low.endswith(("_limit", "_cap", "_max")):
         inferred_op = Operator.LTE
-    elif snake.startswith(("min_", "lower_")) or snake.endswith(("_min", "_minimum", "_threshold")):
+    elif stripped_low.startswith(("min_", "lower_")) or stripped_low.endswith(("_min", "_minimum", "_threshold")):
         inferred_op = Operator.GTE
 
-    if any(k in snake for k in ("rate", "ratio", "percent", "pct", "commission", "discount", "interest", "tax", "deduction")):
+    has_currency_cue = (
+        any(k in low for k in _CURRENCY_IDENT_HINTS)
+        or any(u in comment for u in ("万元", "千元", "元", "CNY", "RMB", "USD", "¥", "￥", "$"))
+    )
+    has_dimensionless_cue = any(k in low for k in _DIMENSIONLESS_SCORE_HINTS)
+    has_explicit_rate_cue = any(k in low for k in ("percent", "pct", "commission", "discount", "interest", "tax", "deduction"))
+
+    # 1. Explicit business rates (or rate/ratio without dimensionless score/threshold semantics)
+    if (
+        has_explicit_rate_cue
+        or (any(k in low for k in ("rate", "ratio")) and not has_dimensionless_cue and not has_currency_cue)
+    ):
         if 0.0 < abs(val) <= 100.0:
             qty = normalize_rate(
                 val,
-                "%" if ("pct" in snake or "percent" in snake or "%" in comment) else "",
+                "%" if ("pct" in low or "percent" in low or "%" in comment) else "",
                 operator=inferred_op,
                 context_text=f"{ident} {comment}",
                 explicit_basis=detect_tax_basis(f"{ident} {comment}"),
@@ -341,7 +449,45 @@ def _infer_dimension_and_quantity(
             )
             return "rate", qty
 
-    if any(k in snake for k in ("days", "day", "business_day", "period", "retention", "warranty", "trial")):
+    # 2. Sub-day / fine-grained duration identifiers (NEVER infer calendar_day for timeout/ttl/sec/ms/interval/delay/hour/minute!)
+    has_fine_time = (
+        _has_token(low, "ms", "millis", "millisecond", "milliseconds", "sec", "secs", "second", "seconds",
+                   "mins", "minute", "minutes", "hour", "hours", "hr", "hrs",
+                   "timeout", "ttl", "interval", "delay", "reserve")
+        or low.endswith("_min")
+        or any(k in low for k in ("timeout", "ttl", "interval", "delay", "millis", "second", "minute", "hour"))
+    )
+    has_day_cue = _has_token(low, "day", "days") or any(k in low for k in ("business_day", "calendar_day")) or any(
+        u in comment for u in ("工作日", "自然日", "天")
+    )
+
+    if has_fine_time and not has_day_cue:
+        # Check explicit finer units BEFORE `_min` so `min_*_seconds` (minimum) is NEVER misread as minutes!
+        if _has_token(low, "ms", "millis", "millisecond", "milliseconds") or "毫秒" in comment:
+            qty = normalize_duration(val, "ms", operator=inferred_op, context_text=f"{ident} {comment}", raw_value=f"{val:g}")
+            return "duration", qty
+        if _has_token(low, "sec", "secs", "second", "seconds") or "second" in low or "秒" in comment:
+            qty = normalize_duration(val, "秒", operator=inferred_op, context_text=f"{ident} {comment}", raw_value=f"{val:g}")
+            return "duration", qty
+        if _has_token(low, "mins", "minute", "minutes") or low.endswith("_min") or "minute" in low or "分钟" in comment:
+            qty = NormalizedQuantity(
+                raw_value=f"{val:g} 分钟",
+                value=float(val),
+                canonical_unit="minute",
+                dimension="duration",
+                comparable_value=round(float(val) / (24.0 * 60.0), 6),
+                operator=inferred_op,
+            )
+            return "duration", qty
+        if _has_token(low, "hour", "hours", "hr", "hrs") or "hour" in low or "小时" in comment:
+            qty = normalize_duration(val, "小时", operator=inferred_op, context_text=f"{ident} {comment}", raw_value=f"{val:g}")
+            return "duration", qty
+        # timeout / ttl / interval / delay default to seconds — NEVER calendar_day!
+        qty = normalize_duration(val, "秒", operator=inferred_op, context_text=f"{ident} {comment}", raw_value=f"{val:g}")
+        return "duration", qty
+
+    # 3. Day/period-based durations
+    if has_day_cue or any(k in low for k in ("period", "retention", "warranty", "trial")):
         unit = "工作日" if ("business" in ctx or "working" in ctx or "工作日" in comment) else "天"
         qty = normalize_duration(
             val,
@@ -353,30 +499,9 @@ def _infer_dimension_and_quantity(
         )
         return "duration", qty
 
-    if any(k in snake for k in ("hours", "hour", "minutes", "minute", "mins", "timeout", "ttl", "reserve")):
-        if "min" in snake or "分钟" in comment:
-            # Normalize minutes into days for duration consistency, or preserve as count if unit-explicit
-            qty = NormalizedQuantity(
-                raw_value=f"{val:g} 分钟",
-                value=float(val),
-                canonical_unit="minute",
-                dimension="duration",
-                comparable_value=round(float(val) / (24.0 * 60.0), 6),
-                operator=inferred_op,
-            )
-            return "duration", qty
-        unit = "小时" if ("hour" in snake or "小时" in comment) else "天"
-        qty = normalize_duration(
-            val,
-            unit,
-            operator=inferred_op,
-            context_text=f"{ident} {comment}",
-            raw_value=f"{val:g}",
-        )
-        return "duration", qty
-
-    if any(k in snake for k in ("cny", "rmb", "yuan", "amount", "threshold", "price", "shipping", "withdraw", "bonus", "credit", "loan")):
-        unit = "万元" if ("wan" in snake or "万元" in comment) else "元"
+    # 4. Currency (requires explicit currency/money semantic cue; bare `threshold`/`score`/`alpha`/`weight` NEVER maps to CNY!)
+    if has_currency_cue:
+        unit = "万元" if ("wan" in low or "万元" in comment) else "元"
         qty = normalize_currency(
             val,
             unit,
@@ -386,7 +511,20 @@ def _infer_dimension_and_quantity(
         )
         return "currency", qty
 
-    if any(k in snake for k in ("attempts", "retries", "retry", "rpm", "qps", "quota", "length", "chars", "count")):
+    # 5. Dimensionless thresholds / scores / weights / ratios
+    if has_dimensionless_cue or any(k in low for k in ("ratio", "rate")):
+        qty = NormalizedQuantity(
+            raw_value=f"{val:g}",
+            value=float(val),
+            canonical_unit="score",
+            dimension="score",
+            comparable_value=float(val),
+            operator=inferred_op,
+        )
+        return "score", qty
+
+    # 6. Discrete counts
+    if any(k in low for k in ("attempts", "retries", "retry", "rpm", "qps", "quota", "length", "chars", "count")):
         qty = NormalizedQuantity(
             raw_value=f"{val:g}",
             value=float(val),
@@ -427,6 +565,11 @@ def _extract_code_open_candidates(
         lit = _parse_literal(m.group("val"))
         if not isinstance(lit, (bool, float, int)):
             continue
+        # Skip runtime metric/accumulator zero-initializations (e.g. `bm25_score = 0.0`, `llm_ms = 0`)
+        if not isinstance(lit, bool) and float(lit) == 0.0 and any(
+            k in snake for k in ("latency", "elapsed", "score", "ms", "bm25", "rrf", "dense")
+        ):
+            continue
         comment = (m.group("comment") or "").strip()
         dim, qty = _infer_dimension_and_quantity(name, lit, comment)
         if not dim or qty is None:
@@ -453,6 +596,43 @@ def _extract_code_open_candidates(
     return out
 
 
+def _sanitize_doc_text_for_open(text: str) -> str:
+    """Strip HTML tags, URLs, Markdown link destinations, and inline code spans before open-discovery parsing."""
+    cleaned = _MD_LINK_RE.sub(r"\1", text)
+    cleaned = _HTML_TAG_RE.sub(" ", cleaned)
+    cleaned = _URL_RE.sub(" ", cleaned)
+    cleaned = _INLINE_CODE_RE.sub(" ", cleaned)
+    return re.sub(r"\s+", " ", cleaned).strip()
+
+
+def _is_doc_noise_candidate(
+    raw_clause: str,
+    clean_clause: str,
+    dim: str,
+    qty: NormalizedQuantity,
+    zh_label: str,
+) -> bool:
+    """Reject non-policy document noise: HTML attributes, semvers, delta/shrink stats, test/task/file counts."""
+    if _DOC_ENGINEERING_LOG_NOISE_RE.search(raw_clause):
+        return True
+    if _DOC_EXAMPLE_NUM_RE.search(clean_clause):
+        return True
+    if dim == "rate":
+        if _DOC_CHANGE_STAT_PCT_RE.search(raw_clause):
+            return True
+        if qty.value is not None and qty.value > 100.0 and not re.search(r"利率|倍率|罚息|赔付", clean_clause):
+            return True
+        # Reject bare decimal version numbers misread as percentages (e.g. "0.7 的 ...")
+        if "%" not in qty.raw_value and "百分比" not in qty.raw_value and _DOC_SEMVER_RE.search(raw_clause):
+            return True
+    if dim == "count":
+        if _DOC_COUNT_NOISE_OBJ_RE.search(raw_clause):
+            return True
+    if not zh_label and not _DOC_POLICY_SIGNAL_RE.search(clean_clause):
+        return True
+    return False
+
+
 def _extract_doc_open_candidates(
     path: Path,
     root_dir: Path,
@@ -470,23 +650,28 @@ def _extract_doc_open_candidates(
             continue
         if in_fence or not stripped or stripped.startswith("#") or (rel_path, lineno) in covered_lines:
             continue
+        if _PURE_HTML_LINE_RE.match(stripped):
+            continue
 
-        for clause in [c.strip() for c in re.split(r"[；;]", stripped) if c.strip()]:
-            tokens, zh_label = _tokenize_prose(clause)
+        for raw_clause in [c.strip() for c in re.split(r"[；;]", stripped) if c.strip()]:
+            clean_clause = _sanitize_doc_text_for_open(raw_clause)
+            if not clean_clause:
+                continue
+            tokens, zh_label = _tokenize_prose(clean_clause, filter_doc_noise=True)
             if len(tokens) < 2:
                 continue
 
             # Try dimensions in order of unit explicitness
             dim_candidates: list[tuple[str, Optional[NormalizedQuantity]]] = []
-            if "%" in clause or "百分比" in clause or "比例" in clause or "费率" in clause or "利率" in clause:
-                dim_candidates.append(("rate", extract_quantity_from_clause(clause, "rate", Operator.EQ)))
-            if any(u in clause for u in ("万元", "千元", "元", "¥", "￥", "CNY", "RMB")):
-                dim_candidates.append(("currency", extract_quantity_from_clause(clause, "currency", Operator.GTE)))
-            if any(u in clause for u in ("分钟", "minutes", "mins")):
-                mm = re.search(r"(\d+(?:\.\d+)?)\s*(分钟|minutes?|mins?)", clause, re.IGNORECASE)
+            if "%" in clean_clause or "百分比" in clean_clause or "比例" in clean_clause or "费率" in clean_clause or "利率" in clean_clause:
+                dim_candidates.append(("rate", extract_quantity_from_clause(clean_clause, "rate", Operator.EQ)))
+            if any(u in clean_clause for u in ("万元", "千元", "元", "¥", "￥", "CNY", "RMB")):
+                dim_candidates.append(("currency", extract_quantity_from_clause(clean_clause, "currency", Operator.GTE)))
+            if any(u in clean_clause for u in ("分钟", "minutes", "mins")):
+                mm = re.search(r"(\d+(?:\.\d+)?)\s*(分钟|minutes?|mins?)", clean_clause, re.IGNORECASE)
                 if mm:
                     val = float(mm.group(1))
-                    op = normalize_operator(clause, default=Operator.LTE)
+                    op = normalize_operator(clean_clause, default=Operator.LTE)
                     dim_candidates.append(
                         (
                             "duration",
@@ -500,13 +685,13 @@ def _extract_doc_open_candidates(
                             ),
                         )
                     )
-            if any(u in clause for u in ("工作日", "自然日", "天", "小时", "周", "个月", "days", "hours")):
-                dim_candidates.append(("duration", extract_quantity_from_clause(clause, "duration", Operator.LTE)))
-            if any(u in clause for u in ("次", "位", "字符", "笔", "条", "rpm", "qps", "attempts", "retries")):
-                dim_candidates.append(("count", extract_quantity_from_clause(clause, "count", Operator.LTE)))
+            if any(u in clean_clause for u in ("工作日", "自然日", "天", "小时", "周", "个月", "days", "hours")):
+                dim_candidates.append(("duration", extract_quantity_from_clause(clean_clause, "duration", Operator.LTE)))
+            if re.search(r"\d+(?:,\d{3})*\s*(?:次/分钟|次/秒|次|位|字符|笔|rpm|qps|attempts?|retries)", clean_clause, re.IGNORECASE):
+                dim_candidates.append(("count", extract_quantity_from_clause(clean_clause, "count", Operator.LTE)))
 
             for dim, qty in dim_candidates:
-                if qty is not None:
+                if qty is not None and not _is_doc_noise_candidate(raw_clause, clean_clause, dim, qty, zh_label):
                     out.append(
                         OpenCandidate(
                             rel_path=rel_path,
@@ -519,7 +704,7 @@ def _extract_doc_open_candidates(
                             tokens=tokens,
                             raw_identifier="",
                             label_hint=zh_label or " ".join(sorted(tokens)),
-                            conditions=extract_text_conditions(clause),
+                            conditions=extract_text_conditions(clean_clause),
                         )
                     )
                     break
@@ -789,13 +974,15 @@ def _tokens_match(a: frozenset[str], b: frozenset[str]) -> bool:
     inter = a & b
     if not inter:
         return False
+    # Never merge unrelated modules solely on a single generic engineering token (e.g. bare `timeout` / `ttl` / `attempt`)
+    if len(inter) == 1 and next(iter(inter)) in _GENERIC_SOLO_CODE_TOKENS:
+        return False
     union = a | b
     jaccard = len(inter) / len(union)
     if len(inter) >= 2:
         return True
     if jaccard >= 0.5:
         return True
-    # Single distinctive stem match only when both sides are compact single-stem business keys
     if len(a) == 1 and len(b) == 1 and inter:
         return True
     return False
@@ -853,6 +1040,17 @@ def _extract_properties_open_candidates(
     return out
 
 
+def _is_paired_min_max_code_bounds(a: OpenCandidate, b: OpenCandidate) -> bool:
+    """Two code identifiers explicitly named `min_*` and `max_*` define a valid range, not the same bound."""
+    if a.medium != MediumType.CODE or b.medium != MediumType.CODE:
+        return False
+    na = a.raw_identifier.lstrip("_")
+    nb = b.raw_identifier.lstrip("_")
+    a_min, a_max = na.startswith("min_"), na.startswith("max_")
+    b_min, b_max = nb.startswith("min_"), nb.startswith("max_")
+    return (a_min and b_max) or (a_max and b_min)
+
+
 def discover_open_domain_invariants(
     files: list[Path],
     root_dir: Path,
@@ -896,7 +1094,9 @@ def discover_open_domain_invariants(
         for cand in group:
             placed = False
             for idx, c_toks in enumerate(cluster_tokens):
-                if _tokens_match(cand.tokens, c_toks):
+                if _tokens_match(cand.tokens, c_toks) and not any(
+                    _is_paired_min_max_code_bounds(cand, existing) for existing in clusters[idx]
+                ):
                     clusters[idx].append(cand)
                     cluster_tokens[idx] = frozenset(c_toks | cand.tokens)
                     placed = True

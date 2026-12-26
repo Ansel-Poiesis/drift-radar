@@ -455,7 +455,9 @@ class DocPolicyExtractor(BaseExtractor):
                 i += 1
                 continue
 
-            sub_clauses = [c.strip() for c in re.split(r"[；;]", stripped) if c.strip()]
+            # A leading Markdown quote is not a strict lower bound. Preserve the source excerpt.
+            prose = re.sub(r"^(?:>\s+)+", "", stripped) if path.suffix.lower() in {".md", ".markdown"} else stripped
+            sub_clauses = [c.strip() for c in re.split(r"[；;]", prose) if c.strip()]
             seen_keys_on_line: set[tuple[str, str]] = set()
 
             for clause in sub_clauses:

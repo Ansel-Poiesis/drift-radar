@@ -116,7 +116,8 @@ def _encode_conditions_z3(
         if _is_numeric_predicate(p):
             numeric_vars.add(p.var)
         else:
-            dom = list(DEFAULT_ENUM_UNIVERSE.get(p.var, ()))
+            # Keep the union across predicates, including custom labels from earlier rules.
+            dom = enum_domains.setdefault(p.var, list(DEFAULT_ENUM_UNIVERSE.get(p.var, ())))
             if isinstance(p.value, list):
                 for item in p.value:
                     s = str(item).lower()
@@ -126,12 +127,10 @@ def _encode_conditions_z3(
                 s = str(p.value).lower()
                 if s not in dom:
                     dom.append(s)
-            if "other" not in dom:
-                dom.append("other")
-            enum_domains[p.var] = dom
-
     enum_vars: dict[str, tuple[Any, list[str]]] = {}
     for var_name, dom in enum_domains.items():
+        if "other" not in dom:
+            dom.append("other")
         iv = z3.Int(f"enum_{var_name}")
         solver.add(iv >= 0, iv < len(dom))
         enum_vars[var_name] = (iv, dom)

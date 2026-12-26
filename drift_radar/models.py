@@ -134,6 +134,8 @@ class NormalizedQuantity(BaseModel):
         def _fmt_num(n: float) -> str:
             if abs(n - round(n)) < 1e-9:
                 return f"{int(round(n)):,}"
+            if self.dimension == "duration":
+                return f"{n:,.6f}".rstrip("0").rstrip(".")
             return f"{n:,.2f}".rstrip("0").rstrip(".")
 
         unit_map = {
@@ -149,6 +151,8 @@ class NormalizedQuantity(BaseModel):
             "jpy": "JPY",
             "percent": "%",
             "count": "次",
+            "score": "",
+            "ratio": "",
         }
         unit_label = unit_map.get(self.canonical_unit, self.canonical_unit)
 
@@ -175,7 +179,11 @@ class NormalizedQuantity(BaseModel):
         op = self.operator.value
         val_str = self.raw_value
         if self.value is not None:
-            num_str = _fmt_num(self.value)
+            value = self.value
+            if self.canonical_unit == "calendar_day" and 0 < value < 1:
+                value *= 24
+                unit_label = "小时"
+            num_str = _fmt_num(value)
             if unit_label == "%":
                 val_str = f"{num_str}%"
             elif unit_label:
@@ -222,6 +230,8 @@ class PatchSuggestion(BaseModel):
     replacement_line: Optional[str] = None
     unified_diff: Optional[str] = None
     auto_applicable: bool = False
+    anchor_path: Optional[str] = None
+    anchor_digest: Optional[str] = None
 
 
 class ContradictionFinding(BaseModel):

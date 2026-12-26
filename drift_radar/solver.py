@@ -106,12 +106,15 @@ def _format_witness_value(val: float, qty: NormalizedQuantity) -> str:
         elif qty.canonical_unit == "second":
             display_val = val * 86400.0
             unit_suffix = " 秒"
+        elif qty.canonical_unit == "calendar_day" and 0 < val < 1:
+            display_val = val * 24.0
+            unit_suffix = " 小时"
         else:
             unit_suffix = " 自然日"
 
     if abs(display_val - round(display_val)) < 1e-6:
         num = f"{int(round(display_val)):,}"
-    elif abs(display_val) < 0.01:
+    elif qty.dimension == "duration" or abs(display_val) < 0.01:
         num = f"{display_val:.6f}".rstrip("0").rstrip(".")
     else:
         num = f"{display_val:,.2f}".rstrip("0").rstrip(".")
@@ -122,6 +125,9 @@ def _pick_midpoint(a: float, b: float, dimension: str) -> float:
     lo, hi = min(a, b), max(a, b)
     mid = (lo + hi) / 2.0
     span = hi - lo
+    if dimension == "duration" and span < 1.0:
+        # Round only for display after converting days back to hours/minutes/seconds.
+        return mid
     if dimension in {"duration", "currency"} and span >= 2.0:
         return float(round(mid))
     if span < 0.05:
