@@ -4,8 +4,13 @@ from __future__ import annotations
 import json
 from pathlib import Path
 import shutil
+import socket
 import tempfile
+import threading
+import time
 import unittest
+import urllib.error
+import urllib.request
 
 from drift_radar.engine import DriftCompiler
 from drift_radar.reporter import render_html_report
@@ -56,25 +61,76 @@ class TestReviewReport(unittest.TestCase):
 
     def test_changed_target_or_preview_requires_another_review(self):
         try:
-            from fastapi.testclient import TestClient
+            import uvicorn
             from drift_radar.web import create_app
         except ImportError:
             self.skipTest("FastAPI workbench extras unavailable")
-        with TestClient(create_app(self.root)) as api:
+
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.bind(("127.0.0.1", 0))
+            port = s.getsockname()[1]
+
+        server = uvicorn.Server(
+            uvicorn.Config(create_app(self.root), host="127.0.0.1", port=port, log_level="error")
+        )
+        th = threading.Thread(target=server.run, daemon=True)
+        th.start()
+        base = f"http://127.0.0.1:{port}"
+
+        def post_json(path: str, payload: dict) -> tuple[int, str]:
+            req = urllib.request.Request(
+                f"{base}{path}",
+                data=json.dumps(payload).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            try:
+                with urllib.request.urlopen(req, timeout=5) as resp:
+                    return resp.status, resp.read().decode("utf-8")
+            except urllib.error.HTTPError as err:
+                return err.code, err.read().decode("utf-8", errors="replace")
+
+        def get_text(path: str) -> tuple[int, str]:
+            with urllib.request.urlopen(f"{base}{path}", timeout=5) as resp:
+                return resp.status, resp.read().decode("utf-8")
+
+        try:
+            for _ in range(60):
+                try:
+                    urllib.request.urlopen(f"{base}/api/health", timeout=0.5)
+                    break
+                except Exception:
+                    time.sleep(0.05)
+
             req = {"target": str(self.root), "record_history": False}
-            saved = api.post("/api/scan", json=req).json()
-            patch = {"target": str(self.root), "reviewed_root": saved["report"]["project_root"],
-                     "dry_run": False, "reviewed_diff": saved["unified_diff"]}
+            status, body = post_json("/api/scan", req)
+            self.assertEqual(status, 200)
+            saved = json.loads(body)
+            patch = {
+                "target": str(self.root),
+                "reviewed_root": saved["report"]["project_root"],
+                "dry_run": False,
+                "reviewed_diff": saved["unified_diff"],
+            }
             other = self.root.parent / "other"
             shutil.copytree(self.root, other)
-            result = api.post("/api/patch/apply", json={**patch, "target": str(other)})
-            self.assertEqual(result.status_code, 409)
+            status, _ = post_json("/api/patch/apply", {**patch, "target": str(other)})
+            self.assertEqual(status, 409)
+
             src = self.root / "frontend_rules.ts"
             current = src.read_text(encoding="utf8").replace("3000", "3333")
             src.write_text(current, encoding="utf8")
             original = {f.name: f.read_bytes() for f in self.root.iterdir() if f.is_file()}
-            result = api.post("/api/patch/apply", json=patch)
-            self.assertEqual(result.status_code, 409)
+            status, _ = post_json("/api/patch/apply", patch)
+            self.assertEqual(status, 409)
             self.assertEqual(original, {f.name: f.read_bytes() for f in self.root.iterdir() if f.is_file()})
-            self.assertIn('id="group-filter"', api.get("/").text)
-            self.assertIn('id="pair"', api.get("/api/export?format=html").text)
+
+            status, index_html = get_text("/")
+            self.assertEqual(status, 200)
+            self.assertIn('id="group-filter"', index_html)
+            status, export_html = get_text("/api/export?format=html")
+            self.assertEqual(status, 200)
+            self.assertIn('id="pair"', export_html)
+        finally:
+            server.should_exit = True
+            th.join(timeout=3)
