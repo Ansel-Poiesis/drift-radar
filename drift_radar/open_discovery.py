@@ -1,21 +1,31 @@
-"""Deterministic zero-config open-domain concept discovery & `.driftradar.yaml` generator.
+"""Deterministic zero-config open-domain concept discovery 2.0 & `.driftradar.yaml` generator.
 
-Allows DriftRadar to scan unfamiliar enterprise repositories WITHOUT pre-written
-`.driftradar.yaml` rules and WITHOUT paid LLM calls by:
-  1) Extracting unknown numeric/boolean business thresholds across code, `.env`,
-     OpenAPI schemas, CSV/Excel tables, YAML/JSON configs, and Markdown/Word docs;
-  2) Normalizing Chinese/English business phrases and code identifiers into semantic
-     token sets;
-  3) Clustering dimension-compatible candidates that appear across >=2 distinct files
-     into canonical `open.<slug>` invariants fed straight into the Z3 SMT compiler.
+v3.0 upgrades:
+  - AST-driven code candidate extraction (Python `ast`, Tree-sitter TS/JS/Go/Java, strict regex fallback):
+    eliminates function call kwargs, docstrings, parameter defaults, mutable `let` state flags,
+    and `.env` credentials (`is_sensitive_key` + `redact_secrets`).
+  - Automatic exclusion of test, fixture, build, audit, and telemetry snapshot files/directories.
+  - Complete-Linkage / Medoid clustering replacing greedy snowball token union (`c_toks | cand.tokens`),
+    requiring every member pair in a cluster to satisfy strict semantic similarity & consistent dimension.
+  - Exports `extract_open_candidates_for_file(path, text, medium)` and `cluster_open_candidates(...)`
+    so `IncrementalIRCache` can cache open-discovery candidates incrementally per file.
 """
 
 from __future__ import annotations
 
+import ast
 import csv
+import fnmatch
 import io
 import json
 import re
+try:
+    import tomllib  # type: ignore[import-not-found]
+except ModuleNotFoundError:
+    try:
+        import tomli as tomllib  # type: ignore[import-not-found]
+    except ModuleNotFoundError:
+        tomllib = None  # type: ignore[assignment]
 from collections import defaultdict
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -23,11 +33,11 @@ from typing import Any, Optional
 
 import yaml
 
-from drift_radar.conditions import extract_text_conditions, parse_scope_conditions
-from drift_radar.extractors.base import rel_posix_path
-from drift_radar.extractors.doc_policy import _read_document_lines
+from drift_radar.conditions import extract_text_conditions, parse_scope_conditions, predicates_to_expr
+from drift_radar.extractors.base import JsonSpanNode, parse_json_with_spans, rel_posix_path
+from drift_radar.extractors.doc_policy import _read_document_lines, _update_fence_state
 from drift_radar.extractors.table_csv import _pick_col, build_table_quantity
-from drift_radar.extractors.ts_js import _camel_to_snake, _parse_literal
+from drift_radar.extractors.ts_js import _camel_to_snake, _get_ts_parser, _node_text, _parse_literal
 from drift_radar.models import (
     ArtifactSource,
     AtomicInvariant,
@@ -39,15 +49,82 @@ from drift_radar.models import (
 from drift_radar.normalizer import (
     detect_tax_basis,
     extract_quantity_from_clause,
+    infer_unit_from_identifier,
     normalize_boolean,
     normalize_currency,
+    normalize_data_size,
     normalize_duration,
     normalize_operator,
     normalize_rate,
+    normalize_throughput,
+)
+from drift_radar.redaction import is_sensitive_key, redact_secrets
+from drift_radar.symbol_table import eval_python_const_expr, eval_text_const_expr, parse_env_placeholder
+
+# Directories excluded from open-domain discovery (relative path segments, lowercased)
+OPEN_EXCLUDED_DIRS: frozenset[str] = frozenset({
+    "tests",
+    "test",
+    "__tests__",
+    "__fixtures__",
+    "fixtures",
+    "__mocks__",
+    "mocks",
+    "testdata",
+    "e2e",
+    "cypress",
+    "playwright",
+    "results",
+    "audit",
+    "audits",
+    "benchmark",
+    "benchmarks",
+    "perf",
+    "snapshots",
+    "coverage",
+    "dist",
+    "build",
+    "out",
+    "target",
+    "artifacts",
+    "assets",
+    "backlog",
+    "motion",
+})
+
+OPEN_EXCLUDED_FILE_GLOBS: tuple[str, ...] = (
+    "*_test.py",
+    "test_*.py",
+    "conftest.py",
+    "*_test.go",
+    "*test.java",
+    "*.test.ts",
+    "*.test.tsx",
+    "*.test.js",
+    "*.test.jsx",
+    "*.test.cjs",
+    "*.test.mjs",
+    "*.spec.ts",
+    "*.spec.tsx",
+    "*.spec.js",
+    "*.spec.jsx",
+    "telemetry*.json",
+    "audit*.json",
+    "benchmark*.json",
+    "verification*.json",
+    "eval_report*.json",
+    "trace*.json",
+    "frames*.json",
+    "raf-timing*.json",
+    "*.analysis.json",
+    "*.history.json",
+    "metrics*.json",
+    "prompts.json",
+    "prompt-*.txt",
 )
 
 # High-signal engineering noise identifiers that are never cross-medium business policies
-NOISE_IDENTIFIERS = {
+NOISE_IDENTIFIERS: frozenset[str] = frozenset({
     "port",
     "host",
     "debug",
@@ -80,9 +157,31 @@ NOISE_IDENTIFIERS = {
     "none",
     "version",
     "schema_version",
-}
+    "settled",
+    "elapsed_ms",
+    "elapsed_seconds",
+    "sampled_span_ms",
+    "average_cpu_percent",
+    "capture_count",
+    "expected_duration",
+    "duration_ts",
+    "duration",
+    "max_ms",
+    "min_ms",
+    "ms",
+    "intervals_above33ms",
+    "retrieval_p50_ms",
+    "retrieval_p95_ms",
+    "llm_p50_ms",
+    "llm_p95_ms",
+    "latency_p50_ms",
+    "latency_p95_ms",
+    "retrieval_ms",
+    "llm_ms",
+    "latency_ms",
+})
 
-GENERIC_STOP_TOKENS = {
+GENERIC_STOP_TOKENS: frozenset[str] = frozenset({
     "max",
     "min",
     "default",
@@ -105,10 +204,18 @@ GENERIC_STOP_TOKENS = {
     "minute",
     "mins",
     "sec",
+    "secs",
     "seconds",
+    "second",
+    "ms",
+    "millis",
+    "millisecond",
+    "milliseconds",
     "cny",
     "rmb",
     "usd",
+    "eur",
+    "gbp",
     "yuan",
     "allow",
     "enable",
@@ -124,11 +231,43 @@ GENERIC_STOP_TOKENS = {
     "the",
     "a",
     "an",
+    "and",
+    "or",
+    "with",
+    "from",
+    "into",
+    "right",
+    "left",
+    "text",
     "config",
     "setting",
     "policy",
     "rule",
-}
+    "time",
+    "ts",
+    "span",
+    "median",
+    "average",
+    "mean",
+    "elapsed",
+    "total",
+    "byte",
+    "bytes",
+    "kb",
+    "mb",
+    "gb",
+    "tb",
+    "kib",
+    "mib",
+    "gib",
+    "tib",
+    "bps",
+    "qps",
+    "rps",
+    "rpm",
+    "rph",
+    "rpd",
+})
 
 # Bilingual business-stem mapping so Chinese docs and English code cluster deterministically
 ZH_TO_EN_STEMS: tuple[tuple[str, tuple[str, ...]], ...] = (
@@ -187,6 +326,7 @@ EN_SYNONYM_MAP: dict[str, str] = {
     "failures": "attempt",
     "rpm": "quota",
     "qps": "quota",
+    "rps": "quota",
     "throttle": "quota",
     "ratelimit": "quota",
     "free_delivery": "shipping",
@@ -215,10 +355,15 @@ EN_SYNONYM_MAP: dict[str, str] = {
     "trial_days": "trial",
 }
 
-_CODE_ASSIGN_RE = re.compile(
-    r"^\s*(?:export\s+)?(?:const|let|var|final\s+[A-Za-z0-9_<>\[\]]+|public\s+static\s+final\s+[A-Za-z0-9_<>\[\]]+|private\s+static\s+final\s+[A-Za-z0-9_<>\[\]]+)?\s*"
+# Strict fallback regex (never matches `let`, never matches trailing comma `,` kwargs/params)
+_STRICT_CONST_ASSIGN_RE = re.compile(
+    r"^\s*(?:export\s+)?(?:const|final\s+[A-Za-z0-9_<>\[\]]+|public\s+static\s+final\s+[A-Za-z0-9_<>\[\]]+|private\s+static\s+final\s+[A-Za-z0-9_<>\[\]]+)?\s*"
     r"(?P<name>[A-Za-z_][A-Za-z0-9_]*)\s*(?::\s*[A-Za-z0-9_<>\[\]| ]+)?\s*=\s*"
-    r"(?P<val>true|false|True|False|-?\d+(?:[_\d]*)(?:\.\d+)?)[LlfFdD]?\s*[,;]?\s*(?:(?://|#)(?P<comment>.*))?$"
+    r"(?P<val>true|false|True|False|-?\d+(?:[_\d]*)(?:\.\d+)?)[LlfFdD]?\s*;?\s*(?:(?://|#)(?P<comment>.*))?$"
+)
+
+_ENV_ASSIGN_RE = re.compile(
+    r"^\s*(?:export\s+)?(?P<name>[A-Za-z_][A-Za-z0-9_]*)\s*=\s*(?P<val>[^#\n]*?)\s*(?:#(?P<comment>.*))?$"
 )
 
 _BUSINESS_SUFFIX_HINTS = (
@@ -259,6 +404,7 @@ _BUSINESS_SUFFIX_HINTS = (
     "ratio",
     "percent",
     "pct",
+    "bps",
     "discount",
     "commission",
     "interest",
@@ -266,6 +412,9 @@ _BUSINESS_SUFFIX_HINTS = (
     "retries",
     "rpm",
     "qps",
+    "rps",
+    "rph",
+    "rpd",
     "quota",
     "length",
     "shipping",
@@ -276,6 +425,13 @@ _BUSINESS_SUFFIX_HINTS = (
     "trial",
     "login",
     "password",
+    "bytes",
+    "kb",
+    "mb",
+    "gb",
+    "kib",
+    "mib",
+    "gib",
 )
 
 # Technical/markup/benchmark words that must NOT become spurious open-domain business concepts in prose docs
@@ -292,27 +448,39 @@ _DOC_PROSE_NOISE_TOKENS: frozenset[str] = frozenset({
     "tokens", "mode", "flag", "flags", "check", "checks", "status", "error", "level",
     "met", "ok", "utf", "utf8", "pdf", "csv", "txt", "mib", "gib", "mb", "gb", "kb",
     "ms", "v1", "v2", "v3", "v4", "vf", "gpu", "cuda", "cudnn", "float16", "int8",
-    "foil", "foilpage", "atlas", "citeflow", "atelier", "workbench", "chromium", "headless",
+    "workbench", "chromium", "headless",
     "supplement", "semantic", "support", "not", "assessed", "citation", "compact", "ingest",
     "true", "false", "none", "null", "for", "the", "with", "from", "into", "that", "this",
     "product", "app", "ui", "ux", "dom", "css", "svg", "env", "git", "pr", "ci", "cd",
+    "and", "or", "right", "left", "text", "bold", "word", "letter", "letters",
 })
 
-# Generic single-stem engineering identifiers that must not collide across unrelated code modules
+# Generic single-stem engineering identifiers that must NEVER merge unrelated constants on a 1-token overlap
 _GENERIC_SOLO_CODE_TOKENS: frozenset[str] = frozenset({
     "timeout", "ttl", "attempt", "interval", "delay", "quota", "length",
-    "count", "score", "weight", "alpha", "ratio", "threshold",
+    "count", "score", "weight", "alpha", "ratio", "threshold", "budget",
+    "debounce", "duration", "latency", "window", "period", "exit", "enter",
+    "save", "load", "start", "stop", "init", "poll", "sync", "wait", "sleep",
+    "pause", "tick", "frame", "step", "render", "scroll", "fade", "slide",
+    "zoom", "scale", "opacity", "beta", "delta", "size", "bytes", "limit",
+    "cap", "rate", "fee", "bonus", "price", "value", "state", "settled",
+    "capture", "sample", "sampled", "cpu", "memory", "control", "leave",
+    "fallback", "response", "request", "payload", "body", "buffer", "cache",
 })
 
 _CURRENCY_IDENT_HINTS = (
     "cny", "rmb", "usd", "eur", "gbp", "hkd", "jpy", "yuan", "amount", "price", "fee",
     "shipping", "withdraw", "bonus", "credit", "loan", "refund", "payout", "reimburse",
-    "cost", "budget", "salary", "pay", "yuan",
+    "cost", "budget", "salary", "pay",
 )
 
 _DIMENSIONLESS_SCORE_HINTS = (
     "threshold", "score", "alpha", "beta", "gamma", "weight", "epsilon",
     "temperature", "prob", "confidence", "similarity", "abstain", "rerank",
+)
+
+_TELEMETRY_KEY_RE = re.compile(
+    r"(?i)(?:^|_)(?:elapsed|sampled|p50|p95|p99|latency|cpu|memory|rss|heap|fps|raf|frame|capture|duration_ts|expected_duration|above\d+ms)(?:$|_)"
 )
 
 _HTML_TAG_RE = re.compile(r"<[^>]+>")
@@ -356,9 +524,26 @@ _DOC_SEMVER_RE = re.compile(
 )
 
 
+def is_excluded_open_discovery_path(rel_path: str) -> bool:
+    """Return True if a relative repo path is a test, fixture, build, audit, or telemetry artifact."""
+    norm = rel_path.replace("\\", "/").lstrip("./")
+    parts = [p.lower() for p in norm.split("/") if p]
+    if not parts:
+        return True
+    # Check directory segments
+    for seg in parts[:-1]:
+        if seg in OPEN_EXCLUDED_DIRS:
+            return True
+    fname = parts[-1]
+    for pat in OPEN_EXCLUDED_FILE_GLOBS:
+        if fnmatch.fnmatch(fname, pat):
+            return True
+    return False
+
+
 @dataclass
 class OpenCandidate:
-    """Raw extracted candidate invariant awaiting cross-file clustering."""
+    """Raw extracted candidate invariant awaiting cross-file complete-linkage clustering."""
 
     rel_path: str
     medium: MediumType
@@ -373,6 +558,41 @@ class OpenCandidate:
     conditions: list[ConditionPredicate] = field(default_factory=list)
     doc_version: Optional[str] = None
     effective_date: Optional[str] = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "rel_path": self.rel_path,
+            "medium": self.medium.value,
+            "line_start": self.line_start,
+            "symbol": self.symbol,
+            "excerpt": self.excerpt,
+            "dimension": self.dimension,
+            "quantity": self.quantity.model_dump(mode="json"),
+            "tokens": sorted(self.tokens),
+            "raw_identifier": self.raw_identifier,
+            "label_hint": self.label_hint,
+            "conditions": [c.model_dump(mode="json") for c in self.conditions],
+            "doc_version": self.doc_version,
+            "effective_date": self.effective_date,
+        }
+
+    @classmethod
+    def from_dict(cls, payload: dict[str, Any]) -> "OpenCandidate":
+        return cls(
+            rel_path=str(payload["rel_path"]),
+            medium=MediumType(payload["medium"]),
+            line_start=int(payload["line_start"]),
+            symbol=str(payload["symbol"]),
+            excerpt=str(payload["excerpt"]),
+            dimension=str(payload["dimension"]),
+            quantity=NormalizedQuantity.model_validate(payload["quantity"]),
+            tokens=frozenset(str(t) for t in payload.get("tokens", [])),
+            raw_identifier=str(payload.get("raw_identifier", "")),
+            label_hint=str(payload.get("label_hint", "")),
+            conditions=[ConditionPredicate.model_validate(c) for c in payload.get("conditions", [])],
+            doc_version=payload.get("doc_version"),
+            effective_date=payload.get("effective_date"),
+        )
 
 
 def _tokenize_identifier(ident: str) -> frozenset[str]:
@@ -426,18 +646,35 @@ def _infer_dimension_and_quantity(
     elif stripped_low.startswith(("min_", "lower_")) or stripped_low.endswith(("_min", "_minimum", "_threshold")):
         inferred_op = Operator.GTE
 
+    # 0. Explicit throughput identifiers (`_qps`, `_rps`, `_rpm`, `_rph`, `_rpd`, `req_per_sec`, `req_per_min`)
+    if _has_token(low, "qps", "rps", "rpm", "rph", "rpd") or any(
+        k in low for k in ("req_per_sec", "req_per_min", "req_per_hour", "req_per_day")
+    ):
+        unit = infer_unit_from_identifier(low, comment, "throughput")
+        qty = normalize_throughput(val, unit, operator=inferred_op, context_text=f"{ident} {comment}", raw_value=f"{val:g} {unit}")
+        return "throughput", qty
+
+    # 0.5 Explicit data size identifiers (`_bytes`, `_kb`, `_mb`, `_gb`, `_kib`, `_mib`, `_gib`)
+    if _has_token(low, "bytes", "kb", "mb", "gb", "tb", "kib", "mib", "gib", "tib"):
+        unit = infer_unit_from_identifier(low, comment, "data_size")
+        qty = normalize_data_size(val, unit, operator=inferred_op, context_text=f"{ident} {comment}", raw_value=f"{val:g} {unit}")
+        return "data_size", qty
+
     has_currency_cue = (
         any(k in low for k in _CURRENCY_IDENT_HINTS)
         or any(u in comment for u in ("万元", "千元", "元", "CNY", "RMB", "USD", "¥", "￥", "$"))
     )
     has_dimensionless_cue = any(k in low for k in _DIMENSIONLESS_SCORE_HINTS)
-    has_explicit_rate_cue = any(k in low for k in ("percent", "pct", "commission", "discount", "interest", "tax", "deduction"))
+    has_explicit_rate_cue = any(k in low for k in ("percent", "pct", "bps", "commission", "discount", "interest", "tax", "deduction"))
 
     # 1. Explicit business rates (or rate/ratio without dimensionless score/threshold semantics)
     if (
         has_explicit_rate_cue
         or (any(k in low for k in ("rate", "ratio")) and not has_dimensionless_cue and not has_currency_cue)
     ):
+        if _has_token(low, "bps") or "bps" in comment.lower() or "基点" in comment:
+            qty = normalize_rate(val, "bps", operator=inferred_op, context_text=f"{ident} {comment}", explicit_basis=detect_tax_basis(f"{ident} {comment}"), raw_value=f"{val:g} bps")
+            return "rate", qty
         if 0.0 < abs(val) <= 100.0:
             qty = normalize_rate(
                 val,
@@ -451,18 +688,24 @@ def _infer_dimension_and_quantity(
 
     # 2. Sub-day / fine-grained duration identifiers (NEVER infer calendar_day for timeout/ttl/sec/ms/interval/delay/hour/minute!)
     has_fine_time = (
-        _has_token(low, "ms", "millis", "millisecond", "milliseconds", "sec", "secs", "second", "seconds",
-                   "mins", "minute", "minutes", "hour", "hours", "hr", "hrs",
-                   "timeout", "ttl", "interval", "delay", "reserve")
+        _has_token(
+            low,
+            "ms", "millis", "millisecond", "milliseconds",
+            "sec", "secs", "second", "seconds",
+            "mins", "minute", "minutes",
+            "hour", "hours", "hr", "hrs",
+            "timeout", "ttl", "interval", "delay", "reserve",
+        )
         or low.endswith("_min")
         or any(k in low for k in ("timeout", "ttl", "interval", "delay", "millis", "second", "minute", "hour"))
     )
-    has_day_cue = _has_token(low, "day", "days") or any(k in low for k in ("business_day", "calendar_day")) or any(
-        u in comment for u in ("工作日", "自然日", "天")
+    has_day_cue = (
+        _has_token(low, "day", "days")
+        or any(k in low for k in ("business_day", "calendar_day"))
+        or any(u in comment for u in ("工作日", "自然日", "天"))
     )
 
     if has_fine_time and not has_day_cue:
-        # Check explicit finer units BEFORE `_min` so `min_*_seconds` (minimum) is NEVER misread as minutes!
         if _has_token(low, "ms", "millis", "millisecond", "milliseconds") or "毫秒" in comment:
             qty = normalize_duration(val, "ms", operator=inferred_op, context_text=f"{ident} {comment}", raw_value=f"{val:g}")
             return "duration", qty
@@ -482,7 +725,6 @@ def _infer_dimension_and_quantity(
         if _has_token(low, "hour", "hours", "hr", "hrs") or "hour" in low or "小时" in comment:
             qty = normalize_duration(val, "小时", operator=inferred_op, context_text=f"{ident} {comment}", raw_value=f"{val:g}")
             return "duration", qty
-        # timeout / ttl / interval / delay default to seconds — NEVER calendar_day!
         qty = normalize_duration(val, "秒", operator=inferred_op, context_text=f"{ident} {comment}", raw_value=f"{val:g}")
         return "duration", qty
 
@@ -524,7 +766,7 @@ def _infer_dimension_and_quantity(
         return "score", qty
 
     # 6. Discrete counts
-    if any(k in low for k in ("attempts", "retries", "retry", "rpm", "qps", "quota", "length", "chars", "count")):
+    if any(k in low for k in ("attempts", "retries", "retry", "quota", "length", "chars", "count")):
         qty = NormalizedQuantity(
             raw_value=f"{val:g}",
             value=float(val),
@@ -538,61 +780,391 @@ def _infer_dimension_and_quantity(
     return None, None
 
 
-def _extract_code_open_candidates(
-    path: Path,
-    root_dir: Path,
+def _make_code_candidate(
+    *,
+    rel_path: str,
+    lineno: int,
+    name: str,
+    val: bool | float | int,
+    excerpt: str,
+    comment: str,
+    covered_lines: set[tuple[str, int]],
+    symbol: Optional[str] = None,
+) -> Optional[OpenCandidate]:
+    if (rel_path, lineno) in covered_lines:
+        return None
+    if is_sensitive_key(name):
+        return None
+    snake = _camel_to_snake(name)
+    if snake in NOISE_IDENTIFIERS or len(snake) < 4 or _TELEMETRY_KEY_RE.search(snake):
+        return None
+    if not any(h in snake for h in _BUSINESS_SUFFIX_HINTS):
+        return None
+    if not isinstance(val, (bool, float, int)):
+        return None
+    if not isinstance(val, bool) and float(val) == 0.0 and any(
+        k in snake for k in ("latency", "elapsed", "score", "ms", "bm25", "rrf", "dense", "attempt", "retry")
+    ):
+        return None
+    clean_comment = redact_secrets(comment)
+    dim, qty = _infer_dimension_and_quantity(name, val, clean_comment)
+    if not dim or qty is None:
+        return None
+    tokens = _tokenize_identifier(name)
+    prose_tokens, zh_label = _tokenize_prose(clean_comment)
+    combined_tokens = frozenset(tokens | prose_tokens)
+    if not combined_tokens:
+        return None
+    return OpenCandidate(
+        rel_path=rel_path,
+        medium=MediumType.CODE,
+        line_start=lineno,
+        symbol=symbol or name,
+        excerpt=redact_secrets(excerpt.strip())[:240],
+        dimension=dim,
+        quantity=qty,
+        tokens=combined_tokens,
+        raw_identifier=snake,
+        label_hint=zh_label or snake.replace("_", " ").title(),
+    )
+
+
+def _extract_python_ast_open_candidates(
+    rel_path: str,
+    text: str,
     covered_lines: set[tuple[str, int]],
 ) -> list[OpenCandidate]:
-    rel_path = rel_posix_path(path, root_dir)
-    lines = path.read_text(encoding="utf-8-sig", errors="replace").splitlines()
-    out: list[OpenCandidate] = []
+    """Extract only module-level & class-level immutable constants via Python `ast` (zero kwargs/docstring/local noise)."""
+    try:
+        tree = ast.parse(text, filename=rel_path)
+    except SyntaxError:
+        return []
+    lines = text.splitlines()
 
-    for lineno, raw_line in enumerate(lines, start=1):
-        if (rel_path, lineno) in covered_lines:
+    # Collect local constant map and detect reassigned variables (mutable state flags)
+    local_exprs: dict[str, ast.AST] = {}
+    assign_counts: dict[str, int] = defaultdict(int)
+    targets_to_visit: list[tuple[str, ast.stmt, str]] = []
+
+    for node in tree.body:
+        if isinstance(node, (ast.Assign, ast.AnnAssign)):
+            t_name = None
+            if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
+                t_name = node.targets[0].id
+            elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.value is not None:
+                t_name = node.target.id
+            if t_name:
+                assign_counts[t_name] += 1
+                if node.value is not None:
+                    local_exprs[t_name] = node.value
+                targets_to_visit.append((t_name, node, t_name))
+        elif isinstance(node, ast.ClassDef):
+            cls_counts: dict[str, int] = defaultdict(int)
+            for item in node.body:
+                t_name = None
+                if isinstance(item, ast.Assign) and len(item.targets) == 1 and isinstance(item.targets[0], ast.Name):
+                    t_name = item.targets[0].id
+                elif isinstance(item, ast.AnnAssign) and isinstance(item.target, ast.Name) and item.value is not None:
+                    t_name = item.target.id
+                if t_name:
+                    cls_counts[t_name] += 1
+            for item in node.body:
+                t_name = None
+                if isinstance(item, ast.Assign) and len(item.targets) == 1 and isinstance(item.targets[0], ast.Name):
+                    t_name = item.targets[0].id
+                elif isinstance(item, ast.AnnAssign) and isinstance(item.target, ast.Name) and item.value is not None:
+                    t_name = item.target.id
+                if t_name and cls_counts[t_name] == 1:
+                    targets_to_visit.append((t_name, item, f"{node.name}.{t_name}"))
+
+    out: list[OpenCandidate] = []
+    for name, stmt, sym in targets_to_visit:
+        if "." not in sym and assign_counts[name] > 1:
             continue
+        val_node = getattr(stmt, "value", None)
+        if val_node is None:
+            continue
+        val, _unit = eval_python_const_expr(val_node, lambda n: local_exprs.get(n))
+        if not isinstance(val, (bool, int, float)):
+            continue
+        lineno = getattr(stmt, "lineno", 1)
+        raw_line = lines[lineno - 1] if 1 <= lineno <= len(lines) else ""
+        comment = raw_line.split("#", 1)[1].strip() if "#" in raw_line else ""
+        cand = _make_code_candidate(
+            rel_path=rel_path,
+            lineno=lineno,
+            name=name,
+            val=val,
+            excerpt=raw_line,
+            comment=comment,
+            covered_lines=covered_lines,
+            symbol=sym,
+        )
+        if cand is not None:
+            out.append(cand)
+    return out
+
+
+def _extract_ts_ast_open_candidates(
+    rel_path: str,
+    suffix: str,
+    text: str,
+    covered_lines: set[tuple[str, int]],
+) -> Optional[list[OpenCandidate]]:
+    """Extract only top-level `const` / `enum` / config-object constants via Tree-sitter (zero `let`/function-local/param noise)."""
+    parser = _get_ts_parser(suffix)
+    if parser is None:
+        return None
+    source_bytes = text.encode("utf-8")
+    lines = text.splitlines()
+    root = parser.parse(source_bytes).root_node
+    out: list[OpenCandidate] = []
+    const_vals: dict[str, tuple[Any, Optional[str]]] = {}
+
+    def _inline_comment(lineno: int) -> str:
+        if 1 <= lineno <= len(lines):
+            ln = lines[lineno - 1]
+            if "//" in ln:
+                return ln.split("//", 1)[1].strip()
+        return ""
+
+    def _handle_declarator(decl, *, prefix: str = "") -> None:
+        name_node = decl.child_by_field_name("name")
+        val_node = decl.child_by_field_name("value")
+        if name_node is None or val_node is None:
+            return
+        name = _node_text(name_node, source_bytes).strip()
+        if not re.fullmatch(r"[A-Za-z_$][A-Za-z0-9_$]*", name):
+            return
+        if val_node.type == "object":
+            for child in val_node.named_children:
+                if child.type == "pair":
+                    k_n = child.child_by_field_name("key")
+                    v_n = child.child_by_field_name("value")
+                    if k_n and v_n:
+                        k_txt = _node_text(k_n, source_bytes).strip().strip("'\"")
+                        v_txt = _node_text(v_n, source_bytes).strip()
+                        val, unit = eval_text_const_expr(v_txt, lambda n: const_vals.get(n), lang="ts")
+                        if isinstance(val, (bool, int, float)):
+                            lno = child.start_point[0] + 1
+                            raw_ln = lines[lno - 1] if 1 <= lno <= len(lines) else ""
+                            cand = _make_code_candidate(
+                                rel_path=rel_path,
+                                lineno=lno,
+                                name=k_txt,
+                                val=val,
+                                excerpt=raw_ln,
+                                comment=_inline_comment(lno),
+                                covered_lines=covered_lines,
+                                symbol=f"{name}.{k_txt}",
+                            )
+                            if cand is not None:
+                                out.append(cand)
+            return
+
+        v_txt = _node_text(val_node, source_bytes).strip()
+        val, unit = eval_text_const_expr(v_txt, lambda n: const_vals.get(n), lang="ts")
+        if isinstance(val, (bool, int, float)):
+            const_vals[name] = (val, unit)
+            lno = decl.start_point[0] + 1
+            raw_ln = lines[lno - 1] if 1 <= lno <= len(lines) else ""
+            cand = _make_code_candidate(
+                rel_path=rel_path,
+                lineno=lno,
+                name=name,
+                val=val,
+                excerpt=raw_ln,
+                comment=_inline_comment(lno),
+                covered_lines=covered_lines,
+                symbol=f"{prefix}{name}",
+            )
+            if cand is not None:
+                out.append(cand)
+
+    # Walk ONLY top-level statements (and exported declarations), NEVER inside function bodies
+    for child in root.named_children:
+        node = child
+        if node.type == "export_statement":
+            decl = node.child_by_field_name("declaration")
+            if decl is None:
+                continue
+            node = decl
+        if node.type == "lexical_declaration":
+            # Strictly require `const`, NEVER `let`!
+            decl_text = _node_text(node, source_bytes).lstrip()
+            if not decl_text.startswith("const "):
+                continue
+            for sub in node.named_children:
+                if sub.type == "variable_declarator":
+                    _handle_declarator(sub)
+        elif node.type == "enum_declaration":
+            ename_n = node.child_by_field_name("name")
+            ebody = node.child_by_field_name("body")
+            ename = _node_text(ename_n, source_bytes).strip() if ename_n else ""
+            if ebody is not None:
+                for sub in ebody.named_children:
+                    if sub.type == "enum_assignment":
+                        mn = sub.child_by_field_name("name")
+                        vn = sub.child_by_field_name("value")
+                        if mn and vn:
+                            mname = _node_text(mn, source_bytes).strip()
+                            val, _ = eval_text_const_expr(_node_text(vn, source_bytes).strip(), lambda n: const_vals.get(n), lang="ts")
+                            if isinstance(val, (bool, int, float)):
+                                lno = sub.start_point[0] + 1
+                                raw_ln = lines[lno - 1] if 1 <= lno <= len(lines) else ""
+                                cand = _make_code_candidate(
+                                    rel_path=rel_path,
+                                    lineno=lno,
+                                    name=mname,
+                                    val=val,
+                                    excerpt=raw_ln,
+                                    comment=_inline_comment(lno),
+                                    covered_lines=covered_lines,
+                                    symbol=f"{ename}.{mname}" if ename else mname,
+                                )
+                                if cand is not None:
+                                    out.append(cand)
+    return out
+
+
+def _extract_env_open_candidates(
+    rel_path: str,
+    text: str,
+    covered_lines: set[tuple[str, int]],
+) -> list[OpenCandidate]:
+    out: list[OpenCandidate] = []
+    for lineno, raw_line in enumerate(text.splitlines(), start=1):
         stripped = raw_line.strip()
-        if not stripped or stripped.startswith(("#", "//", "/*", "*", "--")):
+        if not stripped or stripped.startswith("#"):
             continue
-        m = _CODE_ASSIGN_RE.match(raw_line)
+        m = _ENV_ASSIGN_RE.match(raw_line)
         if not m:
             continue
         name = m.group("name")
-        snake = _camel_to_snake(name)
-        if snake in NOISE_IDENTIFIERS or len(snake) < 4:
+        if is_sensitive_key(name):
             continue
-        if not any(h in snake for h in _BUSINESS_SUFFIX_HINTS):
+        raw_v = m.group("val").strip()
+        ph = parse_env_placeholder(raw_v)
+        if ph is not None:
+            raw_v = ph[1]
+        lit = _parse_literal(raw_v)
+        if not isinstance(lit, (bool, int, float)):
             continue
+        comment = (m.group("comment") or "").strip()
+        cand = _make_code_candidate(
+            rel_path=rel_path,
+            lineno=lineno,
+            name=name,
+            val=lit,
+            excerpt=stripped,
+            comment=comment,
+            covered_lines=covered_lines,
+            symbol=name,
+        )
+        if cand is not None:
+            out.append(cand)
+    return out
+
+
+def _extract_toml_open_candidates(
+    rel_path: str,
+    text: str,
+    covered_lines: set[tuple[str, int]],
+) -> list[OpenCandidate]:
+    if tomllib is None:
+        return []
+    try:
+        data = tomllib.loads(text)
+    except Exception:
+        return []
+    if not isinstance(data, dict):
+        return []
+    lines = text.splitlines()
+    out: list[OpenCandidate] = []
+
+    def _find_line(k: str) -> int:
+        pat = re.compile(rf"^\s*['\"]?{re.escape(k)}['\"]?\s*=")
+        for idx, ln in enumerate(lines, start=1):
+            if pat.match(ln):
+                return idx
+        return 1
+
+    def _walk(obj: dict[str, Any], trail: list[str]) -> None:
+        for k, v in obj.items():
+            if is_sensitive_key(str(k)):
+                continue
+            if isinstance(v, dict):
+                _walk(v, trail + [str(k)])
+            elif isinstance(v, (bool, int, float)):
+                lno = _find_line(str(k))
+                raw_ln = lines[lno - 1] if 1 <= lno <= len(lines) else f"{k} = {v}"
+                comment = raw_ln.split("#", 1)[1].strip() if "#" in raw_ln else ""
+                cand = _make_code_candidate(
+                    rel_path=rel_path,
+                    lineno=lno,
+                    name=str(k),
+                    val=v,
+                    excerpt=raw_ln,
+                    comment=comment,
+                    covered_lines=covered_lines,
+                    symbol=".".join(trail + [str(k)]),
+                )
+                if cand is not None:
+                    out.append(cand)
+
+    _walk(data, [])
+    return out
+
+
+def _extract_code_open_candidates(
+    path: Path,
+    rel_path: str,
+    text: str,
+    covered_lines: set[tuple[str, int]],
+) -> list[OpenCandidate]:
+    suf = path.suffix.lower()
+    fname = path.name.lower()
+
+    if fname == ".env" or fname.startswith(".env.") or fname.endswith(".env"):
+        return _extract_env_open_candidates(rel_path, text, covered_lines)
+    if suf == ".py":
+        return _extract_python_ast_open_candidates(rel_path, text, covered_lines)
+    if suf in {".ts", ".tsx", ".js", ".mjs", ".cjs"}:
+        ts_res = _extract_ts_ast_open_candidates(rel_path, suf, text, covered_lines)
+        if ts_res is not None:
+            return ts_res
+    if suf == ".toml":
+        if fname in {"pyproject.toml", "cargo.toml", "poetry.toml", "ruff.toml", "mypy.toml"}:
+            return []
+        return _extract_toml_open_candidates(rel_path, text, covered_lines)
+
+    # Strict regex fallback (Go/Java or TS without Tree-sitter): ignores `let` and trailing commas `,`
+    out: list[OpenCandidate] = []
+    for lineno, raw_line in enumerate(text.splitlines(), start=1):
+        stripped = raw_line.strip()
+        if not stripped or stripped.startswith(("#", "//", "/*", "*", "--", "let ", "export let ")):
+            continue
+        if stripped.rstrip().endswith(","):
+            continue
+        m = _STRICT_CONST_ASSIGN_RE.match(raw_line)
+        if not m:
+            continue
+        name = m.group("name")
         lit = _parse_literal(m.group("val"))
         if not isinstance(lit, (bool, float, int)):
             continue
-        # Skip runtime metric/accumulator zero-initializations (e.g. `bm25_score = 0.0`, `llm_ms = 0`)
-        if not isinstance(lit, bool) and float(lit) == 0.0 and any(
-            k in snake for k in ("latency", "elapsed", "score", "ms", "bm25", "rrf", "dense")
-        ):
-            continue
         comment = (m.group("comment") or "").strip()
-        dim, qty = _infer_dimension_and_quantity(name, lit, comment)
-        if not dim or qty is None:
-            continue
-        tokens = _tokenize_identifier(name)
-        prose_tokens, zh_label = _tokenize_prose(comment)
-        combined_tokens = frozenset(tokens | prose_tokens)
-        if not combined_tokens:
-            continue
-        out.append(
-            OpenCandidate(
-                rel_path=rel_path,
-                medium=MediumType.CODE,
-                line_start=lineno,
-                symbol=name,
-                excerpt=stripped[:240],
-                dimension=dim,
-                quantity=qty,
-                tokens=combined_tokens,
-                raw_identifier=snake,
-                label_hint=zh_label or snake.replace("_", " ").title(),
-            )
+        cand = _make_code_candidate(
+            rel_path=rel_path,
+            lineno=lineno,
+            name=name,
+            val=lit,
+            excerpt=stripped,
+            comment=comment,
+            covered_lines=covered_lines,
         )
+        if cand is not None:
+            out.append(cand)
     return out
 
 
@@ -622,8 +1194,7 @@ def _is_doc_noise_candidate(
             return True
         if qty.value is not None and qty.value > 100.0 and not re.search(r"利率|倍率|罚息|赔付", clean_clause):
             return True
-        # Reject bare decimal version numbers misread as percentages (e.g. "0.7 的 ...")
-        if "%" not in qty.raw_value and "百分比" not in qty.raw_value and _DOC_SEMVER_RE.search(raw_clause):
+        if "%" not in qty.raw_value and "百分比" not in qty.raw_value and "bps" not in qty.raw_value.lower() and "‰" not in qty.raw_value and _DOC_SEMVER_RE.search(raw_clause):
             return True
     if dim == "count":
         if _DOC_COUNT_NOISE_OBJ_RE.search(raw_clause):
@@ -635,20 +1206,22 @@ def _is_doc_noise_candidate(
 
 def _extract_doc_open_candidates(
     path: Path,
-    root_dir: Path,
+    rel_path: str,
+    text: Optional[str],
     covered_lines: set[tuple[str, int]],
 ) -> list[OpenCandidate]:
-    rel_path = rel_posix_path(path, root_dir)
-    lines, _ = _read_document_lines(path)
+    if text is not None and path.suffix.lower() not in {".pdf", ".docx"}:
+        lines = text.splitlines()
+    else:
+        lines, _ = _read_document_lines(path)
     out: list[OpenCandidate] = []
-    in_fence = False
+    fence_char: Optional[str] = None
+    fence_len = 0
 
     for lineno, raw_line in enumerate(lines, start=1):
+        toggled, fence_char, fence_len = _update_fence_state(raw_line, fence_char, fence_len)
         stripped = raw_line.strip()
-        if stripped.startswith("```"):
-            in_fence = not in_fence
-            continue
-        if in_fence or not stripped or stripped.startswith("#") or (rel_path, lineno) in covered_lines:
+        if toggled or fence_char is not None or not stripped or stripped.startswith("#") or (rel_path, lineno) in covered_lines:
             continue
         if _PURE_HTML_LINE_RE.match(stripped):
             continue
@@ -661,12 +1234,13 @@ def _extract_doc_open_candidates(
             if len(tokens) < 2:
                 continue
 
-            # Try dimensions in order of unit explicitness
             dim_candidates: list[tuple[str, Optional[NormalizedQuantity]]] = []
-            if "%" in clean_clause or "百分比" in clean_clause or "比例" in clean_clause or "费率" in clean_clause or "利率" in clean_clause:
+            if any(u in clean_clause for u in ("%", "‰", "百分比", "比例", "费率", "利率", "基点")) or re.search(r"\bbps\b", clean_clause, re.IGNORECASE):
                 dim_candidates.append(("rate", extract_quantity_from_clause(clean_clause, "rate", Operator.EQ)))
             if any(u in clean_clause for u in ("万元", "千元", "元", "¥", "￥", "CNY", "RMB")):
                 dim_candidates.append(("currency", extract_quantity_from_clause(clean_clause, "currency", Operator.GTE)))
+            if re.search(r"\d+(?:,\d{3})*(?:\.\d+)?\s*(?:次/分钟|次/秒|次/小时|次/天|rpm|qps|rps|rph|rpd|req/s|req/min|MB/s|KB/s|GB/s)", clean_clause, re.IGNORECASE):
+                dim_candidates.append(("throughput", extract_quantity_from_clause(clean_clause, "throughput", Operator.LTE)))
             if any(u in clean_clause for u in ("分钟", "minutes", "mins")):
                 mm = re.search(r"(\d+(?:\.\d+)?)\s*(分钟|minutes?|mins?)", clean_clause, re.IGNORECASE)
                 if mm:
@@ -687,7 +1261,7 @@ def _extract_doc_open_candidates(
                     )
             if any(u in clean_clause for u in ("工作日", "自然日", "天", "小时", "周", "个月", "days", "hours")):
                 dim_candidates.append(("duration", extract_quantity_from_clause(clean_clause, "duration", Operator.LTE)))
-            if re.search(r"\d+(?:,\d{3})*\s*(?:次/分钟|次/秒|次|位|字符|笔|rpm|qps|attempts?|retries)", clean_clause, re.IGNORECASE):
+            if re.search(r"\d+(?:,\d{3})*\s*(?:次|位|字符|笔|attempts?|retries)", clean_clause, re.IGNORECASE):
                 dim_candidates.append(("count", extract_quantity_from_clause(clean_clause, "count", Operator.LTE)))
 
             for dim, qty in dim_candidates:
@@ -698,8 +1272,8 @@ def _extract_doc_open_candidates(
                             medium=MediumType.DOC,
                             line_start=lineno,
                             symbol=zh_label or "doc.clause",
-                            excerpt=stripped[:240],
-                            dimension=dim,
+                            excerpt=redact_secrets(stripped)[:240],
+                            dimension=qty.dimension,
                             quantity=qty,
                             tokens=tokens,
                             raw_identifier="",
@@ -713,15 +1287,15 @@ def _extract_doc_open_candidates(
 
 def _extract_table_open_candidates(
     path: Path,
-    root_dir: Path,
+    rel_path: str,
+    text: Optional[str],
     covered_lines: set[tuple[str, int]],
 ) -> list[OpenCandidate]:
-    rel_path = rel_posix_path(path, root_dir)
     suffix = path.suffix.lower()
     rows_with_lno: list[tuple[int, str, dict[str, str]]] = []
 
     if suffix in {".csv", ".tsv"}:
-        raw_text = path.read_text(encoding="utf-8-sig", errors="replace")
+        raw_text = text if text is not None else path.read_text(encoding="utf-8-sig", errors="replace")
         raw_lines = raw_text.splitlines()
         reader = csv.DictReader(io.StringIO(raw_text), delimiter="\t" if suffix == ".tsv" else ",")
         for idx, row in enumerate(reader):
@@ -767,7 +1341,7 @@ def _extract_table_open_candidates(
         scope_raw = _pick_col(row, ("scope", "plan", "适用范围"))
         notes_raw = _pick_col(row, ("notes", "description", "说明", "备注"))
 
-        if not metric or not val_raw:
+        if not metric or not val_raw or is_sensitive_key(metric):
             continue
         snake = _camel_to_snake(metric)
         if snake in NOISE_IDENTIFIERS:
@@ -782,17 +1356,21 @@ def _extract_table_open_candidates(
         if not combined:
             continue
 
-        # Infer dimension from unit first, then identifier
         dim: Optional[str] = None
+        u_low = unit_raw.strip().lower()
         if isinstance(lit, bool):
             dim = "boolean"
-        elif unit_raw in {"%", "percent", "百分比"} or "%" in val_raw:
+        elif u_low in {"%", "‰", "bps", "percent", "百分比"} or "%" in val_raw:
             dim = "rate"
-        elif unit_raw in {"元", "万元", "千元", "CNY", "RMB", "分"}:
+        elif u_low in {"qps", "rps", "rpm", "rph", "rpd", "req/s", "req/min", "次/秒", "次/分钟", "mb/s", "kb/s"}:
+            dim = "throughput"
+        elif u_low in {"b", "byte", "bytes", "kb", "mb", "gb", "tb", "kib", "mib", "gib", "tib"}:
+            dim = "data_size"
+        elif unit_raw in {"元", "万元", "千元", "CNY", "RMB", "USD", "分"}:
             dim = "currency"
         elif unit_raw in {"天", "自然日", "工作日", "小时", "周", "月", "days", "business_day", "分钟", "minutes"}:
             dim = "duration"
-        elif unit_raw in {"次", "rpm", "qps", "位", "字符", "attempts", "count"}:
+        elif unit_raw in {"次", "位", "字符", "attempts", "count"}:
             dim = "count"
         else:
             dim, _ = _infer_dimension_and_quantity(metric, lit, notes_raw)
@@ -828,8 +1406,8 @@ def _extract_table_open_candidates(
                 medium=MediumType.TABLE,
                 line_start=lno,
                 symbol=f"row:{lno} ({metric})",
-                excerpt=excerpt[:240],
-                dimension=dim,
+                excerpt=redact_secrets(excerpt)[:240],
+                dimension=qty.dimension,
                 quantity=qty,
                 tokens=combined,
                 raw_identifier=snake,
@@ -842,38 +1420,177 @@ def _extract_table_open_candidates(
 
 def _extract_yaml_json_open_candidates(
     path: Path,
-    root_dir: Path,
+    rel_path: str,
+    text: str,
     covered_lines: set[tuple[str, int]],
 ) -> list[OpenCandidate]:
-    rel_path = rel_posix_path(path, root_dir)
-    raw_text = path.read_text(encoding="utf-8-sig", errors="replace")
-    raw_lines = raw_text.splitlines()
-    try:
-        data = json.loads(raw_text) if path.suffix.lower() == ".json" else yaml.safe_load(raw_text)
-    except Exception:
-        return []
-    if not isinstance(data, dict):
-        return []
+    raw_lines = text.splitlines()
+    suffix = path.suffix.lower()
+    is_json = suffix == ".json"
+
+    if is_json:
+        # C-speed parse first so huge JSON files (>256 KB) never pay Python-level span-tree overhead
+        try:
+            data = json.loads(text)
+        except Exception:
+            return []
+        if not isinstance(data, dict):
+            return []
+        top_keys_low = {str(k).lower() for k in data.keys()}
+        if top_keys_low & {"dependencies", "devdependencies", "samples", "frames", "measurements", "benchmarks", "timings"}:
+            return []
+        root_jnode = parse_json_with_spans(text) if len(text) <= 256_000 else None
+    else:
+        root_jnode = None
+        try:
+            data = yaml.safe_load(text)
+        except Exception:
+            return []
+        if not isinstance(data, dict):
+            return []
 
     is_openapi = "openapi" in data or "swagger" in data
     medium = MediumType.CODE if is_openapi else MediumType.PROMPT
     out: list[OpenCandidate] = []
 
-    def _find_line(needle: str) -> int:
+    def _find_yaml_line(needle: str) -> int:
         for idx, line in enumerate(raw_lines, start=1):
             if needle in line:
                 return idx
         return 1
 
-    def _walk(obj: Any, trail: str) -> None:
+    def _emit_kv_candidate(k_str: str, val: Any, lno: int, trail: str) -> None:
+        if is_sensitive_key(k_str) or (rel_path, lno) in covered_lines:
+            return
+        snake = _camel_to_snake(k_str)
+        if snake in NOISE_IDENTIFIERS or _TELEMETRY_KEY_RE.search(snake):
+            return
+        if not any(h in snake for h in _BUSINESS_SUFFIX_HINTS):
+            return
+        dim, qty = _infer_dimension_and_quantity(k_str, val, "")
+        if not dim or qty is None:
+            return
+        tokens = _tokenize_identifier(k_str)
+        if not tokens:
+            return
+        excerpt = raw_lines[lno - 1].strip() if 1 <= lno <= len(raw_lines) else f"{k_str}: {val}"
+        out.append(
+            OpenCandidate(
+                rel_path=rel_path,
+                medium=medium,
+                line_start=lno,
+                symbol=f"{trail}.{k_str}" if trail else k_str,
+                excerpt=redact_secrets(excerpt)[:240],
+                dimension=dim,
+                quantity=qty,
+                tokens=tokens,
+                raw_identifier=snake,
+                label_hint=snake,
+            )
+        )
+
+    def _emit_prompt_text_candidates(v: str, k_str: str, lno_hint: int, trail: str) -> None:
+        for sub_line in v.splitlines():
+            cleaned = sub_line.strip().lstrip("-*• ").strip()
+            if not cleaned:
+                continue
+            lno = lno_hint if is_json else _find_yaml_line(cleaned[:24])
+            if (rel_path, lno) in covered_lines:
+                continue
+            tokens, zh_label = _tokenize_prose(cleaned, filter_doc_noise=True)
+            if len(tokens) < 2:
+                continue
+            for dim in ("rate", "currency", "throughput", "duration", "count"):
+                qty = extract_quantity_from_clause(cleaned, dim, Operator.LTE)
+                if qty and not _is_doc_noise_candidate(cleaned, cleaned, dim, qty, zh_label):
+                    out.append(
+                        OpenCandidate(
+                            rel_path=rel_path,
+                            medium=medium,
+                            line_start=lno,
+                            symbol=f"{trail}.{k_str}" if trail else k_str,
+                            excerpt=redact_secrets(cleaned)[:240],
+                            dimension=qty.dimension,
+                            quantity=qty,
+                            tokens=tokens,
+                            raw_identifier="",
+                            label_hint=zh_label or " ".join(sorted(tokens)),
+                            conditions=extract_text_conditions(cleaned),
+                        )
+                    )
+                    break
+
+    if is_json and root_jnode is not None:
+        def _walk_json(jnode: JsonSpanNode, trail: str, in_large_array: bool = False) -> None:
+            if isinstance(jnode.value, dict) and isinstance(jnode.items, list):
+                if in_large_array:
+                    return
+                omap = {k: (kn, vn) for k, kn, vn in jnode.items}
+                if "properties" in omap and isinstance(omap["properties"][1].value, dict) and isinstance(omap["properties"][1].items, list):
+                    for pname, _pkn, pvn in omap["properties"][1].items:
+                        if not isinstance(pvn.value, dict) or is_sensitive_key(pname):
+                            continue
+                        snake = _camel_to_snake(pname)
+                        if snake in NOISE_IDENTIFIERS or _TELEMETRY_KEY_RE.search(snake):
+                            continue
+                        pmap = {k: vn for k, _, vn in (pvn.items or [])}
+                        desc = str(pvn.value.get("description", ""))
+                        for bk, op in (("maximum", Operator.LTE), ("minimum", Operator.GTE), ("default", Operator.EQ)):
+                            if bk in pmap and isinstance(pmap[bk].value, (int, float, bool)):
+                                val = pmap[bk].value
+                                if isinstance(val, (int, float)) and not isinstance(val, bool) and val == 0 and bk == "minimum":
+                                    continue
+                                lno = pmap[bk].line_start
+                                if (rel_path, lno) in covered_lines:
+                                    continue
+                                dim, qty = _infer_dimension_and_quantity(pname, val, desc)
+                                if dim and qty:
+                                    qty.operator = op
+                                    tokens = frozenset(_tokenize_identifier(pname) | _tokenize_prose(desc, filter_doc_noise=True)[0])
+                                    if tokens:
+                                        out.append(
+                                            OpenCandidate(
+                                                rel_path=rel_path,
+                                                medium=medium,
+                                                line_start=lno,
+                                                symbol=f"{trail}.{pname}.{bk}",
+                                                excerpt=redact_secrets(raw_lines[lno - 1].strip())[:240],
+                                                dimension=dim,
+                                                quantity=qty,
+                                                tokens=tokens,
+                                                raw_identifier=snake,
+                                                label_hint=_tokenize_prose(desc)[1] or snake,
+                                            )
+                                        )
+                                    break
+                for k, _kn, vn in jnode.items:
+                    if is_sensitive_key(k):
+                        continue
+                    if isinstance(vn.value, str) and k.lower() in {"system_prompt", "prompt", "instructions", "rules", "guidelines"}:
+                        _emit_prompt_text_candidates(vn.value, k, vn.line_start, trail)
+                    elif isinstance(vn.value, (int, float, bool)):
+                        _emit_kv_candidate(k, vn.value, vn.line_start, trail)
+                    elif isinstance(vn.value, (dict, list)):
+                        _walk_json(vn, f"{trail}.{k}" if trail else k, in_large_array=False)
+            elif isinstance(jnode.value, list) and isinstance(jnode.items, list):
+                # Lists of >5 dicts are telemetry/measurement series, not config policy rules
+                is_series = len(jnode.items) > 5 and all(isinstance(it.value, dict) for it in jnode.items[:5])
+                if is_series:
+                    return
+                for idx, item in enumerate(jnode.items):
+                    _walk_json(item, f"{trail}[{idx}]", in_large_array=False)
+
+        _walk_json(root_jnode, "")
+        return out
+
+    def _walk_yaml(obj: Any, trail: str) -> None:
         if isinstance(obj, dict):
-            # Schema properties (OpenAPI or Tool Schema)
             if isinstance(obj.get("properties"), dict):
                 for pname, pschema in obj["properties"].items():
-                    if not isinstance(pschema, dict):
+                    if not isinstance(pschema, dict) or is_sensitive_key(str(pname)):
                         continue
-                    snake = _camel_to_snake(pname)
-                    if snake in NOISE_IDENTIFIERS:
+                    snake = _camel_to_snake(str(pname))
+                    if snake in NOISE_IDENTIFIERS or _TELEMETRY_KEY_RE.search(snake):
                         continue
                     desc = str(pschema.get("description", ""))
                     for bk, op in (("maximum", Operator.LTE), ("minimum", Operator.GTE), ("default", Operator.EQ)):
@@ -881,13 +1598,13 @@ def _extract_yaml_json_open_candidates(
                             val = pschema[bk]
                             if isinstance(val, (int, float)) and not isinstance(val, bool) and val == 0 and bk == "minimum":
                                 continue
-                            lno = _find_line(pname)
+                            lno = _find_yaml_line(str(pname))
                             if (rel_path, lno) in covered_lines:
                                 continue
-                            dim, qty = _infer_dimension_and_quantity(pname, val, desc)
+                            dim, qty = _infer_dimension_and_quantity(str(pname), val, desc)
                             if dim and qty:
                                 qty.operator = op
-                                tokens = frozenset(_tokenize_identifier(pname) | _tokenize_prose(desc)[0])
+                                tokens = frozenset(_tokenize_identifier(str(pname)) | _tokenize_prose(desc, filter_doc_noise=True)[0])
                                 if tokens:
                                     out.append(
                                         OpenCandidate(
@@ -895,7 +1612,7 @@ def _extract_yaml_json_open_candidates(
                                             medium=medium,
                                             line_start=lno,
                                             symbol=f"{trail}.{pname}.{bk}",
-                                            excerpt=raw_lines[lno - 1].strip()[:240],
+                                            excerpt=redact_secrets(raw_lines[lno - 1].strip())[:240],
                                             dimension=dim,
                                             quantity=qty,
                                             tokens=tokens,
@@ -905,99 +1622,34 @@ def _extract_yaml_json_open_candidates(
                                     )
                                 break
             for k, v in obj.items():
-                if isinstance(v, str) and k.lower() in {"system_prompt", "prompt", "instructions", "rules", "guidelines"}:
-                    for sub_line in v.splitlines():
-                        cleaned = sub_line.strip().lstrip("-*• ").strip()
-                        if not cleaned:
-                            continue
-                        lno = _find_line(cleaned[:24])
-                        if (rel_path, lno) in covered_lines:
-                            continue
-                        tokens, zh_label = _tokenize_prose(cleaned)
-                        if len(tokens) < 2:
-                            continue
-                        for dim in ("rate", "currency", "duration", "count"):
-                            qty = extract_quantity_from_clause(cleaned, dim, Operator.LTE)
-                            if qty:
-                                out.append(
-                                    OpenCandidate(
-                                        rel_path=rel_path,
-                                        medium=medium,
-                                        line_start=lno,
-                                        symbol=f"{trail}.{k}",
-                                        excerpt=cleaned[:240],
-                                        dimension=dim,
-                                        quantity=qty,
-                                        tokens=tokens,
-                                        raw_identifier="",
-                                        label_hint=zh_label or " ".join(sorted(tokens)),
-                                        conditions=extract_text_conditions(cleaned),
-                                    )
-                                )
-                                break
+                k_str = str(k)
+                if is_sensitive_key(k_str):
+                    continue
+                if isinstance(v, str) and k_str.lower() in {"system_prompt", "prompt", "instructions", "rules", "guidelines"}:
+                    _emit_prompt_text_candidates(v, k_str, 1, trail)
                 elif isinstance(v, (int, float, bool)):
-                    snake = _camel_to_snake(str(k))
-                    if snake not in NOISE_IDENTIFIERS and any(h in snake for h in _BUSINESS_SUFFIX_HINTS):
-                        lno = _find_line(f"{k}")
-                        if (rel_path, lno) not in covered_lines:
-                            dim, qty = _infer_dimension_and_quantity(str(k), v, "")
-                            if dim and qty:
-                                tokens = _tokenize_identifier(str(k))
-                                if tokens:
-                                    out.append(
-                                        OpenCandidate(
-                                            rel_path=rel_path,
-                                            medium=medium,
-                                            line_start=lno,
-                                            symbol=f"{trail}.{k}" if trail else str(k),
-                                            excerpt=raw_lines[lno - 1].strip()[:240],
-                                            dimension=dim,
-                                            quantity=qty,
-                                            tokens=tokens,
-                                            raw_identifier=snake,
-                                            label_hint=snake,
-                                        )
-                                    )
+                    _emit_kv_candidate(k_str, v, _find_yaml_line(k_str), trail)
                 elif isinstance(v, (dict, list)):
-                    _walk(v, f"{trail}.{k}" if trail else str(k))
+                    _walk_yaml(v, f"{trail}.{k_str}" if trail else k_str)
         elif isinstance(obj, list):
+            is_series = len(obj) > 5 and all(isinstance(it, dict) for it in obj[:5])
+            if is_series:
+                return
             for idx, item in enumerate(obj):
-                _walk(item, f"{trail}[{idx}]")
+                _walk_yaml(item, f"{trail}[{idx}]")
 
-    _walk(data, "")
+    _walk_yaml(data, "")
     return out
 
 
-def _tokens_match(a: frozenset[str], b: frozenset[str]) -> bool:
-    if not a or not b:
-        return False
-    inter = a & b
-    if not inter:
-        return False
-    # Never merge unrelated modules solely on a single generic engineering token (e.g. bare `timeout` / `ttl` / `attempt`)
-    if len(inter) == 1 and next(iter(inter)) in _GENERIC_SOLO_CODE_TOKENS:
-        return False
-    union = a | b
-    jaccard = len(inter) / len(union)
-    if len(inter) >= 2:
-        return True
-    if jaccard >= 0.5:
-        return True
-    if len(a) == 1 and len(b) == 1 and inter:
-        return True
-    return False
-
-
 def _extract_properties_open_candidates(
-    path: Path,
-    root_dir: Path,
+    rel_path: str,
+    text: str,
     covered_lines: set[tuple[str, int]],
 ) -> list[OpenCandidate]:
-    rel_path = rel_posix_path(path, root_dir)
-    lines = path.read_text(encoding="utf-8-sig", errors="replace").splitlines()
     out: list[OpenCandidate] = []
     prop_re = re.compile(r"^\s*(?P<key>[A-Za-z0-9_.\-]+)\s*(?:=|:)\s*(?P<val>[^#!\n]*?)\s*(?:(?:#|!)(?P<comment>.*))?$")
-    for lineno, raw_line in enumerate(lines, start=1):
+    for lineno, raw_line in enumerate(text.splitlines(), start=1):
         if (rel_path, lineno) in covered_lines:
             continue
         stripped = raw_line.strip()
@@ -1007,37 +1659,107 @@ def _extract_properties_open_candidates(
         if not m:
             continue
         key = m.group("key").strip()
+        if is_sensitive_key(key):
+            continue
         leaf = key.split(".")[-1].replace("-", "_")
-        snake = _camel_to_snake(leaf)
-        if snake in NOISE_IDENTIFIERS or len(snake) < 4:
-            continue
-        if not any(h in snake for h in _BUSINESS_SUFFIX_HINTS):
-            continue
-        lit = _parse_literal(m.group("val").strip())
+        raw_v = m.group("val").strip()
+        ph = parse_env_placeholder(raw_v)
+        if ph is not None:
+            raw_v = ph[1]
+        lit = _parse_literal(raw_v)
         if not isinstance(lit, (bool, float, int)):
             continue
         comment = (m.group("comment") or "").strip()
-        dim, qty = _infer_dimension_and_quantity(snake, lit, comment)
-        if not dim or qty is None:
-            continue
-        tokens = frozenset(_tokenize_identifier(snake) | _tokenize_prose(comment)[0])
-        if not tokens:
-            continue
-        out.append(
-            OpenCandidate(
-                rel_path=rel_path,
-                medium=MediumType.CODE,
-                line_start=lineno,
-                symbol=f"prop.{key}",
-                excerpt=stripped[:240],
-                dimension=dim,
-                quantity=qty,
-                tokens=tokens,
-                raw_identifier=snake,
-                label_hint=_tokenize_prose(comment)[1] or snake.replace("_", " ").title(),
-            )
+        cand = _make_code_candidate(
+            rel_path=rel_path,
+            lineno=lineno,
+            name=leaf,
+            val=lit,
+            excerpt=stripped,
+            comment=comment,
+            covered_lines=covered_lines,
+            symbol=f"prop.{key}",
         )
+        if cand is not None:
+            out.append(cand)
     return out
+
+
+_CODE_EXTS = {".py", ".ts", ".tsx", ".js", ".mjs", ".cjs", ".go", ".java", ".toml", ".properties"}
+_DOC_EXTS = {".md", ".markdown", ".txt", ".pdf", ".docx"}
+_TABLE_EXTS = {".csv", ".tsv", ".xlsx", ".xlsm"}
+_CFG_EXTS = {".yaml", ".yml", ".json"}
+_BINARY_EXTS = {".pdf", ".docx", ".xlsx", ".xlsm"}
+
+
+def extract_open_candidates_for_file(
+    path: Path,
+    text: Optional[str] = None,
+    medium: Optional[MediumType] = None,
+    *,
+    root_dir: Optional[Path] = None,
+    covered_lines: Optional[set[tuple[str, int]]] = None,
+) -> list[OpenCandidate]:
+    """Single-file open-discovery candidate extractor designed for `IncrementalIRCache` integration."""
+    rel_path = rel_posix_path(path, root_dir) if root_dir is not None else path.name
+    if is_excluded_open_discovery_path(rel_path):
+        return []
+
+    cov = covered_lines or set()
+    suf = path.suffix.lower()
+    fname = path.name.lower()
+
+    if text is None and suf not in _BINARY_EXTS:
+        try:
+            text = path.read_text(encoding="utf-8-sig", errors="replace")
+        except OSError:
+            return []
+
+    if suf == ".properties":
+        return _extract_properties_open_candidates(rel_path, text or "", cov)
+    if suf in _CODE_EXTS or fname == ".env" or fname.startswith(".env.") or fname.endswith(".env"):
+        return _extract_code_open_candidates(path, rel_path, text or "", cov)
+    if suf in _DOC_EXTS or medium == MediumType.DOC:
+        return _extract_doc_open_candidates(path, rel_path, text, cov)
+    if suf in _TABLE_EXTS or medium == MediumType.TABLE:
+        return _extract_table_open_candidates(path, rel_path, text, cov)
+    if suf in _CFG_EXTS or medium == MediumType.PROMPT:
+        return _extract_yaml_json_open_candidates(path, rel_path, text or "", cov)
+    return []
+
+
+def _tokens_similarity(a: frozenset[str], b: frozenset[str]) -> float:
+    """Strict pairwise semantic token similarity (returns 0.0 when incompatible)."""
+    if not a or not b:
+        return 0.0
+    inter = a & b
+    if not inter:
+        return 0.0
+    # Shared intersection MUST contain at least one domain-specific (non-generic) token
+    domain_inter = inter - _GENERIC_SOLO_CODE_TOKENS
+    if not domain_inter:
+        return 0.0
+    if a == b:
+        return 1.0
+    # If both sides carry conflicting domain qualifiers while sharing only 1 domain token, do not merge
+    diff_a = (a - b) - _GENERIC_SOLO_CODE_TOKENS
+    diff_b = (b - a) - _GENERIC_SOLO_CODE_TOKENS
+    if diff_a and diff_b and len(domain_inter) < 2:
+        return 0.0
+    union = a | b
+    jaccard = len(inter) / len(union)
+    overlap = len(inter) / min(len(a), len(b))
+    if len(inter) >= 2 and jaccard >= 0.5:
+        return jaccard
+    if len(inter) >= 2 and overlap >= 0.66 and jaccard >= 0.4:
+        return jaccard
+    if len(a) == 1 and len(b) == 1 and inter:
+        return 1.0
+    return 0.0
+
+
+def _tokens_match(a: frozenset[str], b: frozenset[str]) -> bool:
+    return _tokens_similarity(a, b) > 0.0
 
 
 def _is_paired_min_max_code_bounds(a: OpenCandidate, b: OpenCandidate) -> bool:
@@ -1051,6 +1773,113 @@ def _is_paired_min_max_code_bounds(a: OpenCandidate, b: OpenCandidate) -> bool:
     return (a_min and b_max) or (a_max and b_min)
 
 
+def cluster_open_candidates(candidates: list[OpenCandidate]) -> list[AtomicInvariant]:
+    """Complete-Linkage / Medoid clustering of dimension-consistent cross-file open-domain candidates.
+
+    Unlike greedy union clustering (`c_toks | cand.tokens`), every new candidate MUST satisfy
+    strict pairwise token similarity with EVERY existing member of a cluster AND keep a non-generic
+    core token intersection, mathematically eliminating snowball cluster drift.
+    """
+    by_dim: dict[str, list[OpenCandidate]] = defaultdict(list)
+    for cand in candidates:
+        by_dim[cand.dimension].append(cand)
+
+    discovered: list[AtomicInvariant] = []
+    for dim, group in sorted(by_dim.items()):
+        # Deterministic ordering
+        group.sort(key=lambda c: (c.rel_path, c.line_start, c.symbol))
+        clusters: list[list[OpenCandidate]] = []
+        cluster_cores: list[frozenset[str]] = []
+
+        for cand in group:
+            best_idx: Optional[int] = None
+            best_score = 0.0
+            best_core: Optional[frozenset[str]] = None
+
+            for idx, members in enumerate(clusters):
+                # Core intersection must contain at least one non-generic domain token
+                new_core = cluster_cores[idx] & cand.tokens
+                if not new_core or not (new_core - _GENERIC_SOLO_CODE_TOKENS):
+                    continue
+
+                # Complete-linkage check: cand must match EVERY existing member and not be a min/max pair
+                total_sim = 0.0
+                compatible = True
+                for existing in members:
+                    if _is_paired_min_max_code_bounds(cand, existing):
+                        compatible = False
+                        break
+                    sim = _tokens_similarity(cand.tokens, existing.tokens)
+                    if sim <= 0.0:
+                        compatible = False
+                        break
+                    total_sim += sim
+
+                if not compatible:
+                    continue
+                avg_sim = total_sim / len(members)
+                if avg_sim > best_score:
+                    best_score = avg_sim
+                    best_idx = idx
+                    best_core = new_core
+
+            if best_idx is not None and best_core is not None:
+                clusters[best_idx].append(cand)
+                cluster_cores[best_idx] = best_core
+            else:
+                clusters.append([cand])
+                cluster_cores.append(cand.tokens)
+
+        for idx, members in enumerate(clusters):
+            distinct_files = {m.rel_path for m in members}
+            # Require cross-file corroboration (>=2 distinct files) to suppress single-file noise
+            if len(distinct_files) < 2:
+                continue
+
+            core = cluster_cores[idx]
+            token_freq: dict[str, int] = defaultdict(int)
+            for m in members:
+                for t in m.tokens:
+                    token_freq[t] += 1
+            # Prefer core tokens first, then highest frequency, deterministic alpha tie-break
+            ordered_tokens = sorted(
+                token_freq.keys(),
+                key=lambda t: (0 if t in core else 1, -token_freq[t], t),
+            )
+            top_tokens = ordered_tokens[:3]
+            slug = "_".join(top_tokens)
+            concept_key = f"open.{slug}"
+
+            zh_labels = [m.label_hint for m in members if re.search(r"[\u4e00-\u9fff]", m.label_hint)]
+            concept_label = zh_labels[0] if zh_labels else f"{slug.replace('_', ' ').title()} ({dim})"
+
+            for m in members:
+                discovered.append(
+                    AtomicInvariant(
+                        concept_key=concept_key,
+                        concept_label=concept_label,
+                        conditions=list(m.conditions),
+                        condition_expr=predicates_to_expr(m.conditions),
+                        quantity=m.quantity,
+                        source=ArtifactSource(
+                            path=m.rel_path,
+                            medium=m.medium,
+                            line_start=m.line_start,
+                            line_end=m.line_start,
+                            symbol=m.symbol,
+                            excerpt=redact_secrets(m.excerpt)[:240],
+                            doc_version=m.doc_version,
+                            effective_date=m.effective_date,
+                        ),
+                        confidence=0.86,
+                        extraction_method="open_discovery",
+                        notes=f"离线开放域完全连接聚类 (core={','.join(sorted(core))})",
+                    )
+                )
+
+    return discovered
+
+
 def discover_open_domain_invariants(
     files: list[Path],
     root_dir: Path,
@@ -1062,92 +1891,18 @@ def discover_open_domain_invariants(
     }
 
     candidates: list[OpenCandidate] = []
-    code_exts = {".py", ".ts", ".tsx", ".js", ".mjs", ".cjs", ".go", ".java", ".toml", ".properties"}
-    doc_exts = {".md", ".markdown", ".txt", ".pdf", ".docx"}
-    table_exts = {".csv", ".tsv", ".xlsx", ".xlsm"}
-    cfg_exts = {".yaml", ".yml", ".json"}
-
     for fp in files:
-        suf = fp.suffix.lower()
-        name = fp.name.lower()
-        if suf == ".properties":
-            candidates.extend(_extract_properties_open_candidates(fp, root_dir, covered_lines))
-        elif suf in code_exts or name == ".env" or name.startswith(".env.") or name.endswith(".env"):
-            candidates.extend(_extract_code_open_candidates(fp, root_dir, covered_lines))
-        elif suf in doc_exts:
-            candidates.extend(_extract_doc_open_candidates(fp, root_dir, covered_lines))
-        elif suf in table_exts:
-            candidates.extend(_extract_table_open_candidates(fp, root_dir, covered_lines))
-        elif suf in cfg_exts:
-            candidates.extend(_extract_yaml_json_open_candidates(fp, root_dir, covered_lines))
+        candidates.extend(
+            extract_open_candidates_for_file(
+                fp,
+                text=None,
+                medium=None,
+                root_dir=root_dir,
+                covered_lines=covered_lines,
+            )
+        )
 
-    # Cluster dimension-compatible candidates greedily by semantic token overlap
-    by_dim: dict[str, list[OpenCandidate]] = defaultdict(list)
-    for cand in candidates:
-        by_dim[cand.dimension].append(cand)
-
-    discovered: list[AtomicInvariant] = []
-    for dim, group in sorted(by_dim.items()):
-        clusters: list[list[OpenCandidate]] = []
-        cluster_tokens: list[frozenset[str]] = []
-
-        for cand in group:
-            placed = False
-            for idx, c_toks in enumerate(cluster_tokens):
-                if _tokens_match(cand.tokens, c_toks) and not any(
-                    _is_paired_min_max_code_bounds(cand, existing) for existing in clusters[idx]
-                ):
-                    clusters[idx].append(cand)
-                    cluster_tokens[idx] = frozenset(c_toks | cand.tokens)
-                    placed = True
-                    break
-            if not placed:
-                clusters.append([cand])
-                cluster_tokens.append(cand.tokens)
-
-        for members in clusters:
-            distinct_files = {m.rel_path for m in members}
-            # Require cross-file corroboration (>=2 distinct files) to suppress single-file noise
-            if len(distinct_files) < 2:
-                continue
-
-            # Pick deterministic canonical slug from most frequent tokens or identifiers
-            token_freq: dict[str, int] = defaultdict(int)
-            for m in members:
-                for t in m.tokens:
-                    token_freq[t] += 1
-            top_tokens = sorted(token_freq.keys(), key=lambda t: (-token_freq[t], t))[:3]
-            slug = "_".join(top_tokens)
-            concept_key = f"open.{slug}"
-
-            # Prefer Chinese prose label if present, else clean title
-            zh_labels = [m.label_hint for m in members if re.search(r"[\u4e00-\u9fff]", m.label_hint)]
-            concept_label = zh_labels[0] if zh_labels else f"{slug.replace('_', ' ').title()} ({dim})"
-
-            for m in members:
-                discovered.append(
-                    AtomicInvariant(
-                        concept_key=concept_key,
-                        concept_label=concept_label,
-                        conditions=list(m.conditions),
-                        quantity=m.quantity,
-                        source=ArtifactSource(
-                            path=m.rel_path,
-                            medium=m.medium,
-                            line_start=m.line_start,
-                            line_end=m.line_start,
-                            symbol=m.symbol,
-                            excerpt=m.excerpt,
-                            doc_version=m.doc_version,
-                            effective_date=m.effective_date,
-                        ),
-                        confidence=0.86,
-                        extraction_method="open_discovery",
-                        notes=f"离线开放域自动聚类 (tokens={','.join(top_tokens)})",
-                    )
-                )
-
-    return discovered
+    return cluster_open_candidates(candidates)
 
 
 def generate_driftradar_config(target_dir: Path) -> str:
@@ -1212,7 +1967,7 @@ def generate_driftradar_config(target_dir: Path) -> str:
         "concepts": concepts_out,
     }
     header = (
-        "# DriftRadar v2.0 project invariant registry\n"
+        "# DriftRadar v3.0 project invariant registry\n"
         "# Auto-generated by `drift-radar init`. Edit aliases/keywords freely and commit to Git.\n\n"
     )
     return header + yaml.safe_dump(payload, allow_unicode=True, sort_keys=False)

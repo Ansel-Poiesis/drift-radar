@@ -1,4 +1,4 @@
-"""Deterministic interval arithmetic and counterexample witness solver for DriftRadar."""
+"""Deterministic interval arithmetic, refinement classification, and counterexample solver for DriftRadar v3.0."""
 
 from __future__ import annotations
 
@@ -7,6 +7,23 @@ from dataclasses import dataclass
 from typing import Optional
 
 from drift_radar.models import NormalizedQuantity, Operator
+
+NON_NEGATIVE_DIMENSIONS = frozenset({"duration", "currency", "rate", "data_size", "throughput"})
+
+
+def is_non_negative_quantity(qty: NormalizedQuantity) -> bool:
+    """Return True when a quantity naturally lives on x >= 0 (unless it specifies a negative threshold)."""
+    for candidate in (qty.value, qty.comparable_value, qty.upper_value, qty.comparable_upper):
+        if candidate is not None and candidate < 0:
+            return False
+    return qty.dimension in NON_NEGATIVE_DIMENSIONS
+
+
+def should_enforce_non_negative(quantities: list[NormalizedQuantity]) -> bool:
+    """Apply x >= 0 domain floor only when every quantity belongs to a non-negative dimension with non-negative bounds."""
+    if not quantities:
+        return False
+    return all(is_non_negative_quantity(q) for q in quantities)
 
 
 @dataclass(frozen=True)
@@ -46,6 +63,21 @@ class Interval:
             return None
         return Interval(low=low, low_inclusive=low_inc, high=high, high_inclusive=high_inc)
 
+    def is_subset_of(self, other: "Interval") -> bool:
+        """Return True iff every point in `self` also belongs to `other`."""
+        if self.low < other.low - 1e-9:
+            return False
+        if math.isclose(self.low, other.low, rel_tol=0.0, abs_tol=1e-9) and self.low_inclusive and not other.low_inclusive:
+            return False
+        if self.high > other.high + 1e-9:
+            return False
+        if math.isclose(self.high, other.high, rel_tol=0.0, abs_tol=1e-9) and self.high_inclusive and not other.high_inclusive:
+            return False
+        return True
+
+    def equals(self, other: "Interval") -> bool:
+        return self.is_subset_of(other) and other.is_subset_of(self)
+
 
 @dataclass(frozen=True)
 class IntervalComparison:
@@ -57,30 +89,150 @@ class IntervalComparison:
     witness_label: Optional[str]
     left_accepts_witness: Optional[bool]
     right_accepts_witness: Optional[bool]
+    refinement_relation: str = "contradiction"
 
 
-def quantity_to_interval(qty: NormalizedQuantity) -> Optional[Interval]:
+def quantity_to_interval(
+    qty: NormalizedQuantity,
+    *,
+    non_negative: Optional[bool] = None,
+) -> Optional[Interval]:
     """Convert a normalized numeric quantity into an admissible real-number interval."""
     val = qty.comparable_value if qty.comparable_value is not None else qty.value
     if val is None or qty.dimension in {"boolean", "version"}:
         return None
 
+    enforce_nn = is_non_negative_quantity(qty) if non_negative is None else non_negative
+    floor = 0.0 if enforce_nn else -math.inf
+    floor_inc = enforce_nn
+
     op = qty.operator
     if op == Operator.LTE:
-        return Interval(low=0.0, low_inclusive=True, high=val, high_inclusive=True)
+        if val < floor:
+            return None
+        return Interval(low=floor, low_inclusive=floor_inc, high=val, high_inclusive=True)
     if op == Operator.LT:
-        return Interval(low=0.0, low_inclusive=True, high=val, high_inclusive=False)
+        if val < floor or (enforce_nn and math.isclose(val, floor, rel_tol=0.0, abs_tol=1e-9)):
+            return None
+        return Interval(low=floor, low_inclusive=floor_inc, high=val, high_inclusive=False)
     if op == Operator.GTE:
-        return Interval(low=val, low_inclusive=True, high=math.inf, high_inclusive=False)
+        lo = max(floor, val) if enforce_nn else val
+        return Interval(low=lo, low_inclusive=True, high=math.inf, high_inclusive=False)
     if op == Operator.GT:
+        if enforce_nn and val < floor:
+            return Interval(low=floor, low_inclusive=True, high=math.inf, high_inclusive=False)
         return Interval(low=val, low_inclusive=False, high=math.inf, high_inclusive=False)
     if op == Operator.EQ:
+        if enforce_nn and val < floor:
+            return None
         return Interval(low=val, low_inclusive=True, high=val, high_inclusive=True)
     if op == Operator.BETWEEN:
         hi = qty.comparable_upper if qty.comparable_upper is not None else qty.upper_value
         if hi is not None:
-            return Interval(low=min(val, hi), low_inclusive=True, high=max(val, hi), high_inclusive=True)
+            if val <= hi:
+                lo_v, lo_inc, hi_v, hi_inc = val, qty.lower_inclusive, hi, qty.upper_inclusive
+            else:
+                lo_v, lo_inc, hi_v, hi_inc = hi, qty.upper_inclusive, val, qty.lower_inclusive
+            if enforce_nn and lo_v < floor:
+                lo_v, lo_inc = floor, True
+            if lo_v > hi_v or (math.isclose(lo_v, hi_v, rel_tol=0.0, abs_tol=1e-9) and not (lo_inc and hi_inc)):
+                return None
+            return Interval(low=lo_v, low_inclusive=lo_inc, high=hi_v, high_inclusive=hi_inc)
     return None
+
+
+def quantity_to_intervals(
+    qty: NormalizedQuantity,
+    *,
+    non_negative: Optional[bool] = None,
+) -> Optional[list[Interval]]:
+    """Represent a quantity's admissible set as 1 or 2 disjoint intervals (supporting `!=`)."""
+    val = qty.comparable_value if qty.comparable_value is not None else qty.value
+    if val is None or qty.dimension in {"boolean", "version"}:
+        return None
+    enforce_nn = is_non_negative_quantity(qty) if non_negative is None else non_negative
+    if qty.operator == Operator.NEQ:
+        floor = 0.0 if enforce_nn else -math.inf
+        floor_inc = enforce_nn
+        parts: list[Interval] = []
+        if val > floor:
+            parts.append(Interval(low=floor, low_inclusive=floor_inc, high=val, high_inclusive=False))
+        parts.append(Interval(low=max(val, floor) if enforce_nn else val, low_inclusive=(enforce_nn and val < floor), high=math.inf, high_inclusive=False))
+        return parts
+    iv = quantity_to_interval(qty, non_negative=enforce_nn)
+    return [iv] if iv is not None else []
+
+
+def quantity_accepts(
+    qty: NormalizedQuantity,
+    x: float,
+    *,
+    non_negative: Optional[bool] = None,
+) -> Optional[bool]:
+    """Evaluate whether numeric value `x` satisfies `qty` (supporting all operators including `!=` and open/closed BETWEEN)."""
+    parts = quantity_to_intervals(qty, non_negative=non_negative)
+    if parts is None:
+        return None
+    return any(iv.contains(x) for iv in parts)
+
+
+def _union_is_subset(sub: list[Interval], sup: list[Interval]) -> bool:
+    """Return True iff union(sub) is a subset of union(sup) (each list has <=2 sorted disjoint intervals)."""
+    for s in sub:
+        # Check if s is covered by a single interval in sup (sufficient for <=2 disjoint intervals with a point hole)
+        if any(s.is_subset_of(t) for t in sup):
+            continue
+        # Only non-trivial split is if sup has two touching-at-hole pieces; union of two pieces with a hole cannot cover across the hole.
+        return False
+    return True
+
+
+def _unions_disjoint(a: list[Interval], b: list[Interval]) -> bool:
+    return all(ia.intersect(ib) is None for ia in a for ib in b)
+
+
+def compute_refinement_relation(
+    left: NormalizedQuantity,
+    right: NormalizedQuantity,
+    *,
+    non_negative: Optional[bool] = None,
+) -> str:
+    """Classify the directional inclusion relation between anchor `left` and downstream `right`.
+
+    Returns:
+      - ``"equivalent"``: identical admissible sets
+      - ``"strict_refinement"``: ``right`` is strictly tighter than ``left`` (``R ⊂ L``)
+      - ``"contradiction"``: ``right`` accepts inputs forbidden by ``left`` or sets are disjoint
+    """
+    if left.dimension != right.dimension:
+        return "contradiction"
+    if left.dimension == "boolean":
+        return "equivalent" if left.operator == right.operator else "contradiction"
+    if left.dimension == "version":
+        if left.version_tuple and right.version_tuple and left.version_tuple == right.version_tuple:
+            return "equivalent"
+        return "contradiction"
+    if left.dimension == "currency" and left.canonical_unit != right.canonical_unit:
+        return "contradiction"
+    if left.basis and right.basis and left.basis != right.basis:
+        return "contradiction"
+    if left.polarity and right.polarity and left.polarity != right.polarity:
+        return "contradiction"
+
+    nn = should_enforce_non_negative([left, right]) if non_negative is None else non_negative
+    la = quantity_to_intervals(left, non_negative=nn)
+    rb = quantity_to_intervals(right, non_negative=nn)
+    if la is None or rb is None:
+        return "contradiction"
+    r_sub_l = _union_is_subset(rb, la)
+    l_sub_r = _union_is_subset(la, rb)
+    if r_sub_l and l_sub_r:
+        return "equivalent"
+    if _unions_disjoint(la, rb):
+        return "contradiction"
+    if r_sub_l and not l_sub_r:
+        return "strict_refinement"
+    return "contradiction"
 
 
 def _format_witness_value(val: float, qty: NormalizedQuantity) -> str:
@@ -98,7 +250,24 @@ def _format_witness_value(val: float, qty: NormalizedQuantity) -> str:
         }
         unit_suffix = curr_map.get(qty.canonical_unit, f" {qty.canonical_unit.upper()}")
     elif qty.dimension == "rate":
-        unit_suffix = "%"
+        unit_suffix = " bps" if qty.canonical_unit == "bps" else "%"
+    elif qty.dimension == "throughput":
+        if qty.canonical_unit == "req_per_min":
+            display_val = val * 60.0
+            unit_suffix = " req/min"
+        else:
+            unit_suffix = " req/s"
+    elif qty.dimension == "data_size":
+        size_map = {
+            "byte": " B",
+            "kb": " KB",
+            "mb": " MB",
+            "gb": " GB",
+            "kib": " KiB",
+            "mib": " MiB",
+            "gib": " GiB",
+        }
+        unit_suffix = size_map.get(qty.canonical_unit, f" {qty.canonical_unit}")
     elif qty.dimension == "duration":
         if qty.canonical_unit == "minute":
             display_val = val * 1440.0
@@ -139,66 +308,76 @@ def solve_interval_conflict(
     left: NormalizedQuantity,
     right: NormalizedQuantity,
 ) -> Optional[IntervalComparison]:
-    """Compute interval disjointness and a concrete discriminating witness value."""
-    ia = quantity_to_interval(left)
-    ib = quantity_to_interval(right)
-    if ia is None or ib is None:
+    """Compute interval disjointness, refinement relation, and a concrete discriminating witness value."""
+    nn = should_enforce_non_negative([left, right])
+    la = quantity_to_intervals(left, non_negative=nn)
+    rb = quantity_to_intervals(right, non_negative=nn)
+    if la is None or rb is None:
         return None
 
-    intersection = ia.intersect(ib)
-    disjoint = intersection is None
+    disjoint = _unions_disjoint(la, rb)
+    refinement = compute_refinement_relation(left, right, non_negative=nn)
 
     va = left.comparable_value if left.comparable_value is not None else left.value
     vb = right.comparable_value if right.comparable_value is not None else right.value
     if va is None or vb is None:
         return None
 
-    # Generate candidate witness points that separate left and right (including BETWEEN wings)
+    # Generate candidate witness points that separate left and right (including BETWEEN wings, NEQ holes, and negative values)
     candidates: list[float] = []
+    step = 1.0 if left.dimension in {"duration", "currency", "count", "throughput"} else 0.5
+    if left.dimension == "duration" and max(abs(va), abs(vb)) < 1.0:
+        step = max(abs(va - vb) / 2.0, max(abs(va), abs(vb)) * 0.25, 1.0 / 86400.0)
+
+    def _add(pt: float) -> None:
+        if nn and pt < 0:
+            return
+        if not any(math.isclose(pt, existing, rel_tol=0.0, abs_tol=1e-12) for existing in candidates):
+            candidates.append(pt)
+
     if left.operator == Operator.BETWEEN or right.operator == Operator.BETWEEN:
-        pts: list[float] = []
-        for iv in (ia, ib):
+        for iv in la + rb:
             if not math.isinf(iv.low):
-                pts.append(iv.low)
-                if iv.low > 0:
-                    pts.append(_pick_midpoint(0.0, iv.low, left.dimension))
+                _add(iv.low)
+                if nn and iv.low > 0:
+                    _add(_pick_midpoint(0.0, iv.low, left.dimension))
+                _add(iv.low - step)
             if not math.isinf(iv.high):
-                pts.append(iv.high)
-        if not math.isinf(ia.low) and not math.isinf(ia.high):
-            pts.append(_pick_midpoint(ia.low, ia.high, left.dimension))
-        if not math.isinf(ib.low) and not math.isinf(ib.high):
-            pts.append(_pick_midpoint(ib.low, ib.high, left.dimension))
-        if not math.isinf(ia.high) and not math.isinf(ib.high) and not math.isclose(ia.high, ib.high):
-            pts.append(_pick_midpoint(ia.high, ib.high, left.dimension))
-        if not math.isinf(ia.low) and not math.isinf(ib.low) and not math.isclose(ia.low, ib.low):
-            pts.append(_pick_midpoint(ia.low, ib.low, left.dimension))
-        step = 1.0 if left.dimension in {"duration", "currency"} else 0.5
-        for iv in (ia, ib):
-            if not math.isinf(iv.high):
-                pts.append(iv.high + step)
-            if not math.isinf(iv.low) and iv.low >= step:
-                pts.append(iv.low - step)
-        candidates.extend(pts)
+                _add(iv.high)
+                _add(iv.high + step)
+            if not math.isinf(iv.low) and not math.isinf(iv.high) and not math.isclose(iv.low, iv.high):
+                _add(_pick_midpoint(iv.low, iv.high, left.dimension))
+        if len(la) == 1 and len(rb) == 1:
+            ia, ib = la[0], rb[0]
+            if not math.isinf(ia.high) and not math.isinf(ib.high) and not math.isclose(ia.high, ib.high):
+                _add(_pick_midpoint(ia.high, ib.high, left.dimension))
+            if not math.isinf(ia.low) and not math.isinf(ib.low) and not math.isclose(ia.low, ib.low):
+                _add(_pick_midpoint(ia.low, ib.low, left.dimension))
     elif math.isclose(va, vb, rel_tol=0.0, abs_tol=1e-9):
-        # Exact boundary witness (e.g., <= 14 vs < 14 -> witness = 14)
-        candidates.append(va)
+        # Exact boundary witness (e.g. <= 14 vs < 14, == 30 vs != 30, <= 30 vs != 30)
+        _add(va)
+        if nn and va > 0:
+            _add(_pick_midpoint(0.0, va, left.dimension))
+        _add(va - step)
+        _add(va + step)
     else:
-        candidates.append(_pick_midpoint(va, vb, left.dimension))
-        candidates.append(max(va, vb))
-        candidates.append(min(va, vb))
-        step = 1.0 if left.dimension in {"duration", "currency"} else 0.5
-        candidates.append(min(va, vb) + step)
+        _add(_pick_midpoint(va, vb, left.dimension))
+        _add(max(va, vb))
+        _add(min(va, vb))
+        _add(min(va, vb) + step)
+        _add(max(va, vb) + step)
+        _add(min(va, vb) - step)
 
     witness: Optional[float] = None
     left_ok: Optional[bool] = None
     right_ok: Optional[bool] = None
     for cand in candidates:
-        la = ia.contains(cand)
-        rb = ib.contains(cand)
-        if la != rb:
+        la_ok = any(iv.contains(cand) for iv in la)
+        rb_ok = any(iv.contains(cand) for iv in rb)
+        if la_ok != rb_ok:
             witness = cand
-            left_ok = la
-            right_ok = rb
+            left_ok = la_ok
+            right_ok = rb_ok
             break
 
     if witness is None:
@@ -209,9 +388,10 @@ def solve_interval_conflict(
             witness_label=None,
             left_accepts_witness=None,
             right_accepts_witness=None,
+            refinement_relation=refinement,
         )
 
-    boundary_only = math.isclose(va, vb, rel_tol=0.0, abs_tol=1e-9)
+    boundary_only = math.isclose(va, vb, rel_tol=0.0, abs_tol=1e-9) and math.isclose(witness, va, rel_tol=0.0, abs_tol=1e-9)
     val_text = _format_witness_value(witness, left)
     l_verb = "放行" if left_ok else "拒绝"
     r_verb = "放行" if right_ok else "拒绝"
@@ -227,4 +407,5 @@ def solve_interval_conflict(
         witness_label=label,
         left_accepts_witness=left_ok,
         right_accepts_witness=right_ok,
+        refinement_relation=refinement,
     )

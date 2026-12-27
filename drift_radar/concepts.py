@@ -4,12 +4,72 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 import fnmatch
+from functools import lru_cache
+import logging
 from pathlib import Path
+import re
 from typing import Optional
 
 import yaml
 
 from drift_radar.models import MediumType, Operator
+
+_LOG = logging.getLogger(__name__)
+
+CANONICAL_DIMENSIONS = frozenset({
+    "duration",
+    "currency",
+    "rate",
+    "boolean",
+    "version",
+    "count",
+    "throughput",
+    "data_size",
+})
+DIMENSION_ALIASES: dict[str, str] = {
+    "storage": "data_size",
+    "bytes": "data_size",
+    "byte": "data_size",
+    "size": "data_size",
+    "file_size": "data_size",
+    "memory": "data_size",
+    "qps": "throughput",
+    "rpm": "throughput",
+    "bandwidth": "throughput",
+    "rate_limit": "throughput",
+    "time": "duration",
+    "money": "currency",
+    "amount": "currency",
+    "price": "currency",
+    "percentage": "rate",
+    "percent": "rate",
+    "ratio": "rate",
+    "bool": "boolean",
+    "flag": "boolean",
+    "integer": "count",
+    "number": "count",
+}
+
+
+def normalize_dimension_name(raw: str) -> str:
+    """Normalize user-configured concept dimension names and map common aliases (e.g. `storage` -> `data_size`)."""
+    dim = str(raw or "duration").strip().lower()
+    if dim in CANONICAL_DIMENSIONS:
+        return dim
+    mapped = DIMENSION_ALIASES.get(dim)
+    if mapped:
+        _LOG.warning(
+            "Concept dimension '%s' is an alias; normalized automatically to canonical dimension '%s'.",
+            dim,
+            mapped,
+        )
+        return mapped
+    _LOG.warning(
+        "Unknown concept dimension '%s'; supported dimensions are: %s.",
+        dim,
+        ", ".join(sorted(CANONICAL_DIMENSIONS)),
+    )
+    return dim
 
 UNIT_SUFFIX_STRIP = (
     "_usd",
@@ -25,7 +85,44 @@ UNIT_SUFFIX_STRIP = (
     "_seconds",
     "_ms",
     "_hours",
+    "_qps",
+    "_rps",
+    "_rpm",
+    "_rph",
+    "_rpd",
+    "_bps",
+    "_bytes",
+    "_kib",
+    "_mib",
+    "_gib",
+    "_tib",
+    "_kb",
+    "_mb",
+    "_gb",
+    "_tb",
 )
+
+
+@lru_cache(maxsize=512)
+def _compile_ascii_kw_re(kw_lower: str) -> re.Pattern[str]:
+    prefix = r"(?<![a-z0-9])" if kw_lower[0].isascii() and kw_lower[0].isalnum() else ""
+    suffix = r"(?![a-z0-9])" if kw_lower[-1].isascii() and kw_lower[-1].isalnum() else ""
+    return re.compile(prefix + re.escape(kw_lower) + suffix)
+
+
+def _keyword_matches(kw: str, lowered_text: str) -> bool:
+    kw_low = kw.lower()
+    if not kw_low:
+        return False
+    # Fast substring pre-check avoids regex overhead in the common negative case
+    if kw_low not in lowered_text:
+        return False
+    # Enforce ASCII word boundaries when keyword starts or ends with an ASCII alphanumeric char
+    # (prevents "sla" matching "slanting"/"translated", "cap" matching "capital", etc.,
+    # while still matching mixed CJK+ASCII like "SLA目标" / "API限流").
+    if (kw_low[0].isascii() and kw_low[0].isalnum()) or (kw_low[-1].isascii() and kw_low[-1].isalnum()):
+        return bool(_compile_ascii_kw_re(kw_low).search(lowered_text))
+    return True
 
 
 @dataclass(frozen=True)
@@ -393,7 +490,7 @@ class ConceptRegistry:
                 spec = ConceptSpec(
                     key=str(item["key"]),
                     label=str(item.get("label", item["key"])),
-                    dimension=str(item.get("dimension", "duration")),
+                    dimension=normalize_dimension_name(str(item.get("dimension", "duration"))),
                     default_operator=op,
                     code_aliases=tuple(str(x).lower() for x in item.get("code_aliases", [])),
                     text_keywords=tuple(str(x) for x in item.get("text_keywords", [])),
@@ -456,16 +553,33 @@ class ConceptRegistry:
         lowered = text.lower()
         scored: list[tuple[int, ConceptSpec]] = []
 
-        has_pct = "%" in text or "百分比" in text or "percent" in lowered
-        has_currency = any(u in text for u in ("万元", "千元", "元", "¥", "￥")) or "cny" in lowered or "rmb" in lowered
-        has_duration = any(u in text for u in ("工作日", "自然日", "天", "周", "个月", "小时")) or "day" in lowered
+        has_pct = (
+            "%" in text
+            or "‰" in text
+            or "百分比" in text
+            or "基点" in text
+            or "千分" in text
+            or "percent" in lowered
+            or bool(re.search(r"\bbps\b", lowered))
+        )
+        has_currency = any(u in text for u in ("万元", "千元", "元", "¥", "￥", "$", "€", "£")) or "cny" in lowered or "rmb" in lowered or "usd" in lowered
+        has_duration = (
+            any(u in text for u in ("工作日", "自然日", "天", "周", "个月", "小时", "分钟", "秒"))
+            or "day" in lowered
+            or bool(re.search(r"(?<![a-z0-9])\d+(?:\.\d+)?\s*(?:ms|secs?|seconds?|mins?|minutes?|hrs?|hours?|wks?|weeks?|[shdw])(?![a-z])", lowered))
+        )
+        has_throughput = (
+            any(u in text for u in ("次/秒", "次/分钟", "次/小时", "次/天"))
+            or bool(re.search(r"\b(?:qps|rps|rpm|rph|rpd|req/s|req/min|mb/s|kb/s|gb/s)\b", lowered))
+        )
+        has_data_size = bool(re.search(r"\b(?:kib|mib|gib|tib|kb|mb|gb|tb|bytes?)\b", lowered)) or "字节" in text
 
         for spec in self._by_key.values():
             if exclude_version and spec.key == "policy.version":
                 continue
             score = 0
             for kw in spec.text_keywords:
-                if kw.lower() in lowered:
+                if _keyword_matches(kw, lowered):
                     score += max(len(kw), 2)
             if score <= 0:
                 continue
@@ -476,6 +590,10 @@ class ConceptRegistry:
                 score += 6
             elif spec.dimension == "duration" and has_duration:
                 score += 4
+            elif spec.dimension == "throughput" and has_throughput:
+                score += 6
+            elif spec.dimension == "data_size" and has_data_size:
+                score += 6
             scored.append((score, spec))
 
         scored.sort(key=lambda item: item[0], reverse=True)

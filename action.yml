@@ -67,28 +67,40 @@ runs:
 
     - name: Install DriftRadar
       shell: bash
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+        INPUT_INSTALL_EXTRAS: ${{ inputs.install-extras }}
       run: |
-        if [ -n "${{ inputs.install-extras }}" ]; then
-          python -m pip install --upgrade "${{ github.action_path }}[${{ inputs.install-extras }}]"
+        if [ -n "$INPUT_INSTALL_EXTRAS" ]; then
+          python -m pip install --upgrade "${ACTION_PATH}[${INPUT_INSTALL_EXTRAS}]"
         else
-          python -m pip install --upgrade "${{ github.action_path }}"
+          python -m pip install --upgrade "$ACTION_PATH"
         fi
 
     - name: Run DriftRadar Scan
       shell: bash
+      env:
+        INPUT_TARGET: ${{ inputs.target }}
+        INPUT_SARIF_OUT: ${{ inputs.sarif-out }}
+        INPUT_HTML_OUT: ${{ inputs.html-out }}
+        INPUT_PATCH_OUT: ${{ inputs.patch-out }}
+        INPUT_PR_COMMENT_OUT: ${{ inputs.pr-comment-out }}
+        INPUT_FAIL_ON: ${{ inputs.fail-on }}
+        INPUT_DIFF_RANGE: ${{ inputs.diff-range }}
+        INPUT_OPEN_DISCOVERY: ${{ inputs.open-discovery }}
       run: |
         ARGS=(
-          scan "${{ inputs.target }}"
-          --sarif-out "${{ inputs.sarif-out }}"
-          --html-out "${{ inputs.html-out }}"
-          --patch-out "${{ inputs.patch-out }}"
-          --pr-comment-out "${{ inputs.pr-comment-out }}"
-          --fail-on "${{ inputs.fail-on }}"
+          scan "$INPUT_TARGET"
+          --sarif-out "$INPUT_SARIF_OUT"
+          --html-out "$INPUT_HTML_OUT"
+          --patch-out "$INPUT_PATCH_OUT"
+          --pr-comment-out "$INPUT_PR_COMMENT_OUT"
+          --fail-on "$INPUT_FAIL_ON"
         )
-        if [ -n "${{ inputs.diff-range }}" ]; then
-          ARGS+=(--diff "${{ inputs.diff-range }}")
+        if [ -n "$INPUT_DIFF_RANGE" ]; then
+          ARGS+=(--diff "$INPUT_DIFF_RANGE")
         fi
-        if [ "${{ inputs.open-discovery }}" = "true" ]; then
+        if [ "$INPUT_OPEN_DISCOVERY" = "true" ]; then
           ARGS+=(--open-discovery)
         fi
         python -B -X utf8 -m drift_radar "${ARGS[@]}"

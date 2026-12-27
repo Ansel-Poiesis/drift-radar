@@ -13,21 +13,31 @@ from pathlib import Path
 from typing import Optional
 
 from drift_radar.concepts import ConceptRegistry, ConceptSpec
-from drift_radar.conditions import deduplicate_conditions, extract_text_conditions, parse_scope_conditions
+from drift_radar.conditions import (
+    deduplicate_conditions,
+    extract_text_conditions,
+    parse_scope_conditions,
+    predicates_to_expr,
+)
 from drift_radar.extractors.base import BaseExtractor, rel_posix_path
-from drift_radar.models import ArtifactSource, AtomicInvariant, ConditionPredicate, MediumType
+from drift_radar.models import ArtifactSource, AtomicInvariant, ConditionPredicate, MediumType, NormalizedQuantity, Operator
 from drift_radar.normalizer import (
     detect_tax_basis,
     extract_quantity_from_clause,
     infer_unit_from_identifier,
+    make_interval_quantity,
     normalize_currency,
+    normalize_data_size,
     normalize_duration,
     normalize_rate,
+    normalize_throughput,
     normalize_version,
+    parse_number,
 )
+from drift_radar.redaction import redact_secrets
 
 VERSION_LINE_RE = re.compile(
-    r"(?:策略版本|制度版本|文档版本|版本号|版本|policy[_\s-]*version|version)\s*[:：]\s*(v?\d+(?:\.\d+){1,3})",
+    r"^\s*(?:[-*•>]\s*)*(?:\*\*)?(?:策略版本|制度版本|文档版本|政策版本|规则版本|版本号|版本|policy[_\s-]*version|rules[_\s-]*version|doc[_\s-]*version|version)(?:\*\*)?\s*[:：]\s*(?:\*\*)?(v?\d+(?:\.\d+){1,3})\b",
     re.IGNORECASE,
 )
 EFFECTIVE_DATE_RE = re.compile(
@@ -36,6 +46,9 @@ EFFECTIVE_DATE_RE = re.compile(
 )
 HEADING_RE = re.compile(r"^\s*(#{1,6})\s+(.+?)\s*$")
 MD_SEP_ROW_RE = re.compile(r"^\s*\|?\s*:?-{2,}:?\s*(?:\|\s*:?-{2,}:?\s*)+\|?\s*$")
+_FENCE_OPEN_RE = re.compile(r"^\s*(`{3,}|~{3,})")
+_INLINE_CODE_SPAN_RE = re.compile(r"`[^`]+`")
+_UNESCAPED_PIPE_SPLIT_RE = re.compile(r"(?<!\\)\|")
 
 SCOPE_HEADER_HINTS = (
     "层级",
@@ -74,19 +87,38 @@ SLA_PENALTY_HINTS = ("赔付", "抵扣", "代金券", "违约赔", "credit", "co
 
 
 def _split_pipe_row(line: str) -> list[str]:
+    """Split a Markdown pipe-table row respecting escaped pipes (`\\|`)."""
     s = line.strip()
     if s.startswith("|"):
         s = s[1:]
-    if s.endswith("|"):
+    if re.search(r"(?<!\\)\|$", s):
         s = s[:-1]
-    return [cell.strip() for cell in s.split("|")]
+    return [cell.replace(r"\|", "|").strip() for cell in _UNESCAPED_PIPE_SPLIT_RE.split(s)]
 
 
 def _is_pipe_row(line: str) -> bool:
     s = line.strip()
-    if "|" not in s:
+    if not _UNESCAPED_PIPE_SPLIT_RE.search(s):
         return False
     return len(_split_pipe_row(s)) >= 2
+
+
+def _update_fence_state(
+    raw_line: str,
+    fence_char: Optional[str],
+    fence_len: int,
+) -> tuple[bool, Optional[str], int]:
+    """CommonMark fence tracker supporting both backticks (```) and tildes (~~~)."""
+    m = _FENCE_OPEN_RE.match(raw_line)
+    if fence_char is None:
+        if m:
+            seq = m.group(1)
+            return True, seq[0], len(seq)
+        return False, None, 0
+    # Inside fence: close only on matching fence char of at least fence_len with trailing whitespace
+    if re.match(rf"^\s*{re.escape(fence_char)}{{{fence_len},}}\s*$", raw_line):
+        return True, None, 0
+    return False, fence_char, fence_len
 
 
 def _read_document_lines(path: Path) -> tuple[list[str], str]:
@@ -170,7 +202,78 @@ def _extract_cell_quantity(spec: ConceptSpec, header_text: str, cell_text: str):
                 )
         return qty
 
-    # 2. Bare numeric cell (e.g. header="退款期限（工作日）", cell="7") -> synthesize with header unit
+    # 2a. Bare interval cell (e.g. header="退款窗口期（工作日）", cell="14~30" / "14-30" / "[14, 30]")
+    if spec.dimension in {"duration", "currency", "rate", "throughput", "data_size", "count"}:
+        m_br = re.fullmatch(
+            r"(?P<lb>[\[(])\s*(?P<lo>\d+(?:,\d{3})*(?:\.\d+)?)\s*[,，]\s*(?P<hi>\d+(?:,\d{3})*(?:\.\d+)?)\s*(?P<rb>[\])])",
+            cleaned_cell,
+        )
+        m_rng = None
+        if m_br is None:
+            m_rng = re.fullmatch(
+                r"(?:between\s+)?(?P<lo>\d+(?:,\d{3})*(?:\.\d+)?)\s*(?:~|～|[-—–]|至|到|\band\b)\s*(?P<hi>\d+(?:,\d{3})*(?:\.\d+)?)",
+                cleaned_cell,
+                re.IGNORECASE,
+            )
+        m_iv = m_br or m_rng
+        if m_iv is not None:
+            lo_num = parse_number(m_iv.group("lo"))
+            hi_num = parse_number(m_iv.group("hi"))
+            lo_inc = True if m_br is None else (m_br.group("lb") == "[")
+            hi_inc = True if m_br is None else (m_br.group("rb") == "]")
+            # Avoid misparsing year-month dates like 2026-04
+            if not (lo_num >= 1900 and hi_num <= 31) and lo_num < hi_num:
+                q_lo = q_hi = None
+                if spec.dimension == "duration":
+                    unit = infer_unit_from_identifier("", header_text, "duration")
+                    eb = "business_day" if unit == "工作日" else None
+                    q_lo = normalize_duration(lo_num, unit, operator=Operator.BETWEEN, context_text=combined, explicit_basis=eb)
+                    q_hi = normalize_duration(hi_num, unit, operator=Operator.BETWEEN, context_text=combined, explicit_basis=eb)
+                elif spec.dimension == "currency":
+                    unit = infer_unit_from_identifier("", header_text, "currency")
+                    q_lo = normalize_currency(lo_num, unit, operator=Operator.BETWEEN, context_text=combined)
+                    q_hi = normalize_currency(hi_num, unit, operator=Operator.BETWEEN, context_text=combined)
+                elif spec.dimension == "rate":
+                    unit = infer_unit_from_identifier("", header_text, "rate")
+                    if not unit and ("%" in header_text or "费率" in header_text or "比例" in header_text):
+                        unit = "%"
+                    q_lo = normalize_rate(lo_num, unit, operator=Operator.BETWEEN, context_text=combined)
+                    q_hi = normalize_rate(hi_num, unit, operator=Operator.BETWEEN, context_text=combined)
+                elif spec.dimension == "throughput":
+                    unit = infer_unit_from_identifier("", header_text, "throughput")
+                    q_lo = normalize_throughput(lo_num, unit, operator=Operator.BETWEEN, context_text=combined)
+                    q_hi = normalize_throughput(hi_num, unit, operator=Operator.BETWEEN, context_text=combined)
+                elif spec.dimension == "data_size":
+                    unit = infer_unit_from_identifier("", header_text, "data_size")
+                    q_lo = normalize_data_size(lo_num, unit, operator=Operator.BETWEEN, context_text=combined)
+                    q_hi = normalize_data_size(hi_num, unit, operator=Operator.BETWEEN, context_text=combined)
+                elif spec.dimension == "count":
+                    q_lo = NormalizedQuantity(
+                        raw_value=f"{lo_num:g}",
+                        value=lo_num,
+                        canonical_unit="count",
+                        dimension="count",
+                        comparable_value=lo_num,
+                        operator=Operator.BETWEEN,
+                    )
+                    q_hi = NormalizedQuantity(
+                        raw_value=f"{hi_num:g}",
+                        value=hi_num,
+                        canonical_unit="count",
+                        dimension="count",
+                        comparable_value=hi_num,
+                        operator=Operator.BETWEEN,
+                    )
+                if q_lo is not None and q_hi is not None:
+                    return make_interval_quantity(
+                        q_lo,
+                        q_hi,
+                        lower_inclusive=lo_inc,
+                        upper_inclusive=hi_inc,
+                        raw_value=f"{cleaned_cell} ({header_text})",
+                    )
+
+    # 2b. Bare numeric cell (e.g. header="退款期限（工作日）", cell="7") -> synthesize with header unit
     if re.fullmatch(r"\d+(?:,\d{3})*(?:\.\d+)?", cleaned_cell):
         num = float(cleaned_cell.replace(",", ""))
         if spec.dimension == "duration":
@@ -193,15 +296,41 @@ def _extract_cell_quantity(spec: ConceptSpec, header_text: str, cell_text: str):
                 raw_value=f"{cleaned_cell} ({header_text})",
             )
         if spec.dimension == "rate":
+            unit = infer_unit_from_identifier("", header_text, "rate")
+            if not unit and ("%" in header_text or "费率" in header_text or "比例" in header_text):
+                unit = "%"
             return normalize_rate(
                 num,
-                "%" if ("%" in header_text or "费率" in header_text or "比例" in header_text) else "",
+                unit,
                 operator=spec.default_operator,
                 context_text=combined,
                 raw_value=f"{cleaned_cell} ({header_text})",
             )
+        if spec.dimension == "throughput":
+            unit = infer_unit_from_identifier("", header_text, "throughput")
+            return normalize_throughput(
+                num,
+                unit,
+                operator=spec.default_operator,
+                context_text=combined,
+                raw_value=f"{cleaned_cell} {unit}",
+            )
+        if spec.dimension == "data_size":
+            unit = infer_unit_from_identifier("", header_text, "data_size")
+            return normalize_data_size(
+                num,
+                unit,
+                operator=spec.default_operator,
+                context_text=combined,
+                raw_value=f"{cleaned_cell} {unit}",
+            )
 
-    # 3. Fallback: parse combined header + cell text
+    # 3. Fallback: try appending inferred header unit first, then parse combined header + cell text
+    inferred_unit = infer_unit_from_identifier("", header_text, spec.dimension)
+    if inferred_unit:
+        qty_u = extract_quantity_from_clause(f"{cleaned_cell} {inferred_unit}", spec.dimension, spec.default_operator)
+        if qty_u is not None:
+            return qty_u
     return extract_quantity_from_clause(f"{header_text} {cleaned_cell}", spec.dimension, spec.default_operator)
 
 
@@ -241,7 +370,7 @@ def _parse_pipe_table_block(
 
     # Topology A: Multi-column concept matrix (e.g. | 客户层级 | 退款窗口期 | 自动审批上限 | 违约金费率 |)
     if concept_cols:
-        for row_lno, raw_line, cells in data_rows:
+        for row_ord, (row_lno, raw_line, cells) in enumerate(data_rows, start=2):
             row_conds: list[ConditionPredicate] = []
             for s_idx in scope_cols:
                 if s_idx < len(cells) and cells[s_idx]:
@@ -269,12 +398,14 @@ def _parse_pipe_table_block(
                 for extra_c in extract_text_conditions(cell_val):
                     if extra_c.var not in c_vars:
                         cell_conds.append(extra_c)
+                dedup_conds = deduplicate_conditions(cell_conds)
 
                 extracted.append(
                     AtomicInvariant(
                         concept_key=spec.key,
                         concept_label=spec.label,
-                        conditions=deduplicate_conditions(cell_conds),
+                        conditions=dedup_conds,
+                        condition_expr=predicates_to_expr(dedup_conds),
                         quantity=qty,
                         source=ArtifactSource(
                             path=rel_path,
@@ -282,9 +413,10 @@ def _parse_pipe_table_block(
                             line_start=row_lno,
                             line_end=row_lno,
                             symbol=f"{current_heading} [table:{h_text}]",
-                            excerpt=raw_line.strip()[:240],
+                            excerpt=redact_secrets(raw_line.strip())[:240],
                             doc_version=doc_version,
                             effective_date=effective_date,
+                            canonical_coord=f"{current_heading}!R{row_ord}C{col_idx + 1}",
                         ),
                         extraction_method=f"{method_name}_table",
                         confidence=0.96,
@@ -294,7 +426,7 @@ def _parse_pipe_table_block(
 
     # Topology B: Key-Value vertical table (e.g. | 规则项 | 阈值规定 | 适用范围 |)
     if header_cells and any(tok in header_cells[0].lower() for tok in KV_KEY_HEADER_HINTS) and len(header_cells) >= 2:
-        for row_lno, raw_line, cells in data_rows:
+        for row_ord, (row_lno, raw_line, cells) in enumerate(data_rows, start=2):
             if len(cells) < 2 or not cells[0]:
                 continue
             key_cell = cells[0]
@@ -316,11 +448,13 @@ def _parse_pipe_table_block(
             for hc in heading_conditions:
                 if hc.var not in row_vars:
                     merged_conds.append(hc)
+            dedup_conds = deduplicate_conditions(merged_conds)
             extracted.append(
                 AtomicInvariant(
                     concept_key=spec.key,
                     concept_label=spec.label,
-                    conditions=deduplicate_conditions(merged_conds),
+                    conditions=dedup_conds,
+                    condition_expr=predicates_to_expr(dedup_conds),
                     quantity=qty,
                     source=ArtifactSource(
                         path=rel_path,
@@ -328,9 +462,10 @@ def _parse_pipe_table_block(
                         line_start=row_lno,
                         line_end=row_lno,
                         symbol=f"{current_heading} [table:{key_cell}]",
-                        excerpt=raw_line.strip()[:240],
+                        excerpt=redact_secrets(raw_line.strip())[:240],
                         doc_version=doc_version,
                         effective_date=effective_date,
+                        canonical_coord=f"{current_heading}!R{row_ord}C2",
                     ),
                     extraction_method=f"{method_name}_table",
                     confidence=0.96,
@@ -361,16 +496,22 @@ class DocPolicyExtractor(BaseExtractor):
         version_excerpt: str = ""
         effective_date: Optional[str] = None
 
-        # First pass: read version and effective date metadata
+        # First pass: read version and effective date metadata (skipping fenced code blocks & inline code)
+        m_fence_char: Optional[str] = None
+        m_fence_len = 0
         for idx, raw_line in enumerate(lines, start=1):
+            toggled, m_fence_char, m_fence_len = _update_fence_state(raw_line, m_fence_char, m_fence_len)
+            if toggled or m_fence_char is not None:
+                continue
+            line_no_code = _INLINE_CODE_SPAN_RE.sub("", raw_line)
             if doc_version is None:
-                vm = VERSION_LINE_RE.search(raw_line)
+                vm = VERSION_LINE_RE.search(line_no_code)
                 if vm:
                     doc_version = vm.group(1)
                     version_line_no = idx
-                    version_excerpt = raw_line.strip()
+                    version_excerpt = redact_secrets(raw_line.strip())[:240]
             if effective_date is None:
-                dm = EFFECTIVE_DATE_RE.search(raw_line)
+                dm = EFFECTIVE_DATE_RE.search(line_no_code)
                 if dm:
                     effective_date = dm.group(1)
 
@@ -394,13 +535,15 @@ class DocPolicyExtractor(BaseExtractor):
                             excerpt=version_excerpt,
                             doc_version=doc_version,
                             effective_date=effective_date,
+                            canonical_coord=f"metadata:version#L{version_line_no}",
                         ),
                         extraction_method="doc_metadata",
                     )
                 )
 
-        # Second pass: scan pipe tables and prose clauses outside fenced code blocks
-        in_code_fence = False
+        # Second pass: scan pipe tables and prose clauses outside fenced code blocks (` ``` ` and ` ~~~ `)
+        fence_char: Optional[str] = None
+        fence_len = 0
         current_heading = "document"
         heading_conditions: list[ConditionPredicate] = []
         i = 0
@@ -411,11 +554,8 @@ class DocPolicyExtractor(BaseExtractor):
             raw_line = lines[i]
             stripped = raw_line.strip()
 
-            if stripped.startswith("```"):
-                in_code_fence = not in_code_fence
-                i += 1
-                continue
-            if in_code_fence or not stripped:
+            toggled, fence_char, fence_len = _update_fence_state(raw_line, fence_char, fence_len)
+            if toggled or fence_char is not None or not stripped:
                 i += 1
                 continue
 
@@ -431,7 +571,11 @@ class DocPolicyExtractor(BaseExtractor):
                 header_cells = _split_pipe_row(raw_line)
                 data_rows: list[tuple[int, str, list[str]]] = []
                 j = i + 2
-                while j < total_lines and _is_pipe_row(lines[j]) and not lines[j].strip().startswith("```"):
+                while (
+                    j < total_lines
+                    and _is_pipe_row(lines[j])
+                    and not _FENCE_OPEN_RE.match(lines[j])
+                ):
                     data_rows.append((j + 1, lines[j], _split_pipe_row(lines[j])))
                     j += 1
 
@@ -468,8 +612,9 @@ class DocPolicyExtractor(BaseExtractor):
                 for hc in heading_conditions:
                     if hc.var not in clause_vars:
                         merged_conds.append(hc)
+                dedup_conds = deduplicate_conditions(merged_conds)
 
-                cond_sig = "|".join(c.display() for c in merged_conds)
+                cond_sig = "|".join(c.display() for c in dedup_conds)
                 for spec in candidates:
                     if (spec.key, cond_sig) in seen_keys_on_line:
                         continue
@@ -483,7 +628,8 @@ class DocPolicyExtractor(BaseExtractor):
                         AtomicInvariant(
                             concept_key=spec.key,
                             concept_label=spec.label,
-                            conditions=merged_conds,
+                            conditions=dedup_conds,
+                            condition_expr=predicates_to_expr(dedup_conds),
                             quantity=qty,
                             source=ArtifactSource(
                                 path=rel_path,
@@ -491,9 +637,10 @@ class DocPolicyExtractor(BaseExtractor):
                                 line_start=idx,
                                 line_end=idx,
                                 symbol=current_heading,
-                                excerpt=stripped[:240],
+                                excerpt=redact_secrets(stripped)[:240],
                                 doc_version=doc_version,
                                 effective_date=effective_date,
+                                canonical_coord=f"{current_heading}#L{idx}",
                             ),
                             extraction_method=method_name,
                             confidence=0.95,

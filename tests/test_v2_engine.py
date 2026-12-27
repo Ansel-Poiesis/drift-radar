@@ -19,8 +19,19 @@ from drift_radar.patcher import apply_report_patches, write_patch_file
 from drift_radar.pr_comment import build_pr_comment_markdown
 from drift_radar.smt_solver import Z3_AVAILABLE, check_conditions_overlap
 
+try:
+    import tree_sitter  # type: ignore[import-not-found]
+    import tree_sitter_go  # type: ignore[import-not-found]
+    import tree_sitter_java  # type: ignore[import-not-found]
+    import tree_sitter_typescript  # type: ignore[import-not-found]
+
+    _HAS_TREE_SITTER = True
+except ImportError:
+    _HAS_TREE_SITTER = False
+
 
 class TestV2Engine(unittest.TestCase):
+    @unittest.skipUnless(_HAS_TREE_SITTER, "requires tree-sitter language grammars")
     def test_treesitter_go_java_ts_and_sqlglot_extractors(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -326,7 +337,9 @@ class TestV2Engine(unittest.TestCase):
 
         report = DriftCompiler().scan(demo_dir)
         md = build_pr_comment_markdown(report)
-        self.assertIn("DriftRadar v2.", md)
+        from drift_radar import __version__
+
+        self.assertIn(f"DriftRadar v{__version__}", md)
         self.assertIn("```diff", md)
         self.assertIn("Z3 SMT verified", md)
 

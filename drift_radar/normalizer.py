@@ -158,7 +158,7 @@ def detect_currency_code(unit: str = "", text: str = "") -> str:
 
 
 def infer_unit_from_identifier(ident: str, comment: str, dimension: str) -> str:
-    """Infer concrete duration or currency unit from a code/config identifier and comment."""
+    """Infer concrete duration, currency, throughput, data_size, or rate unit from identifier & comment."""
     low_id = ident.lower()
     ctx = f"{low_id} {comment}".lower()
 
@@ -189,6 +189,57 @@ def infer_unit_from_identifier(ident: str, comment: str, dimension: str) -> str:
         if code != "cny":
             return code.upper()
         return "元"
+
+    if dimension == "throughput":
+        if re.search(r"(?:gib/s|gib_per_sec)", ctx):
+            return "GiB/s"
+        if re.search(r"(?:mib/s|mib_per_sec)", ctx):
+            return "MiB/s"
+        if re.search(r"(?:kib/s|kib_per_sec)", ctx):
+            return "KiB/s"
+        if re.search(r"(?:gb/s|gb_per_sec)", ctx):
+            return "GB/s"
+        if re.search(r"(?:mb/s|mb_per_sec)", ctx):
+            return "MB/s"
+        if re.search(r"(?:kb/s|kb_per_sec)", ctx):
+            return "KB/s"
+        if re.search(r"(?:b/s|bytes_per_sec|byte_per_sec)", ctx):
+            return "B/s"
+        if re.search(r"(?:_rpd\b|\brpd\b|req_per_day|req/d|次/天|次/日)", ctx):
+            return "rpd"
+        if re.search(r"(?:_rph\b|\brph\b|req_per_hour|req/h|次/小时)", ctx):
+            return "rph"
+        if re.search(r"(?:_rpm\b|\brpm\b|req_per_min|req/min|per_min|次/分钟|次/分)", ctx):
+            return "rpm"
+        return "qps"
+
+    if dimension == "data_size":
+        if re.search(r"(?:_tib\b|\btib\b)", ctx):
+            return "TiB"
+        if re.search(r"(?:_gib\b|\bgib\b)", ctx):
+            return "GiB"
+        if re.search(r"(?:_mib\b|\bmib\b)", ctx):
+            return "MiB"
+        if re.search(r"(?:_kib\b|\bkib\b)", ctx):
+            return "KiB"
+        if re.search(r"(?:_tb\b|\btb\b)", ctx):
+            return "TB"
+        if re.search(r"(?:_gb\b|\bgb\b)", ctx):
+            return "GB"
+        if re.search(r"(?:_mb\b|\bmb\b)", ctx):
+            return "MB"
+        if re.search(r"(?:_kb\b|\bkb\b)", ctx):
+            return "KB"
+        return "B"
+
+    if dimension == "rate":
+        if re.search(r"(?:_bps\b|\bbps\b|基点|basis\s*points?)", ctx):
+            return "bps"
+        if "‰" in comment or "permille" in ctx or "千分" in comment:
+            return "‰"
+        if "%" in comment or re.search(r"(?:_pct\b|_percent\b)", low_id):
+            return "%"
+        return ""
 
     return ""
 
@@ -334,7 +385,7 @@ def normalize_duration(
         basis = "calendar"
         norm_val = round(num * 365.0, 4)
         comparable = norm_val
-    elif any(k in u for k in ("周", "星期", "week")):
+    elif any(k in u for k in ("周", "星期", "week")) or u in {"w", "wk", "wks"}:
         canonical_unit = "calendar_day"
         basis = "calendar"
         norm_val = round(num * 7.0, 4)
@@ -342,7 +393,11 @@ def normalize_duration(
     elif any(k in u for k in ("月", "month")):
         canonical_unit = "calendar_day"
         basis = "calendar"
-        norm_val = round(num * 30.0, 4)
+        # Exact annual multiples (12 months == 1 year == 365 days) eliminate 360 vs 365 FP
+        if num >= 12.0 and abs(num % 12.0) < 1e-9:
+            norm_val = round((num / 12.0) * 365.0, 4)
+        else:
+            norm_val = round(num * 30.0, 4)
         comparable = norm_val
     else:
         canonical_unit = "calendar_day"
@@ -363,6 +418,32 @@ def normalize_duration(
     )
 
 
+_CURRENCY_PERIOD_MULT: dict[str, float] = {
+    "year": 1.0,
+    "yr": 1.0,
+    "annum": 1.0,
+    "年": 1.0,
+    "quarter": 4.0,
+    "qtr": 4.0,
+    "季度": 4.0,
+    "季": 4.0,
+    "month": 12.0,
+    "mo": 12.0,
+    "月": 12.0,
+    "week": 52.0,
+    "wk": 52.0,
+    "周": 52.0,
+    "day": 365.0,
+    "天": 365.0,
+    "日": 365.0,
+}
+
+_CURRENCY_PERIOD_RE = re.compile(
+    r"(?:/\s*|\bper\s+)(?P<per>year|yr|annum|quarter|qtr|month|mo|week|wk|day|年|季度|季|月|周|天|日)(?![A-Za-z])",
+    re.IGNORECASE,
+)
+
+
 def normalize_currency(
     value: float | int | str,
     unit: str = "元",
@@ -371,23 +452,35 @@ def normalize_currency(
     context_text: str = "",
     explicit_basis: Optional[str] = None,
     raw_value: Optional[str] = None,
+    period: Optional[str] = None,
 ) -> NormalizedQuantity:
-    """Normalize monetary amounts across scales (元/千元/万元/分/k) and ISO currencies (CNY/USD/EUR/GBP/HKD/JPY)."""
+    """Normalize monetary amounts across scales (元/千元/万元/分/k), periods (/month ↔ /year), and ISO currencies."""
     num = parse_number(value)
-    u = unit.strip().lower()
+    u_raw = unit.strip()
+    detected_period = (period or "").strip().lower()
+    if not detected_period:
+        pm = _CURRENCY_PERIOD_RE.search(u_raw) or (
+            _CURRENCY_PERIOD_RE.search(raw_value) if raw_value else None
+        )
+        if pm:
+            detected_period = pm.group("per").lower()
+    u_clean = _CURRENCY_PERIOD_RE.sub("", u_raw).strip().lower()
 
-    if u in {"万元", "万", "wan", "10k"}:
+    if u_clean in {"万元", "万", "wan", "10k"}:
         scaled_val = round(num * 10000.0, 4)
-    elif u in {"千元", "千", "k"}:
+    elif u_clean in {"千元", "千", "k"}:
         scaled_val = round(num * 1000.0, 4)
-    elif u in {"百万", "million"}:
+    elif u_clean in {"百万", "million"}:
         scaled_val = round(num * 1_000_000.0, 4)
-    elif u in {"分", "cent", "cents"}:
+    elif u_clean in {"分", "cent", "cents"}:
         scaled_val = round(num / 100.0, 4)
     else:
         scaled_val = round(num, 4)
 
-    currency_code = detect_currency_code(unit, f"{raw_value or ''} {context_text}")
+    if detected_period in _CURRENCY_PERIOD_MULT:
+        scaled_val = round(scaled_val * _CURRENCY_PERIOD_MULT[detected_period], 4)
+
+    currency_code = detect_currency_code(u_clean, f"{raw_value or ''} {context_text}")
     tax_basis = detect_tax_basis(context_text, explicit_basis)
     return NormalizedQuantity(
         raw_value=raw_value or f"{value} {unit}".strip(),
@@ -409,12 +502,35 @@ def normalize_rate(
     explicit_basis: Optional[str] = None,
     raw_value: Optional[str] = None,
 ) -> NormalizedQuantity:
-    """Normalize decimal ratios (0.05) and percentage values (5%) to canonical percent."""
+    """Normalize decimal ratios (0.005), percents (0.5%), permille (5‰), and basis points (50 bps) to canonical percent."""
     raw_str = str(value).strip()
-    has_pct_symbol = "%" in raw_str or unit.strip().lower() in {"%", "百分比", "percent", "pct"}
-    cleaned_num = parse_number(raw_str.replace("%", ""))
+    u_low = unit.strip().lower()
+    raw_low = raw_str.lower()
 
-    if has_pct_symbol:
+    is_bps = (
+        u_low in {"bps", "bp", "基点", "basis point", "basis points", "万分之"}
+        or bool(re.search(r"(?:\bbps\b|\bbp\b|基点)$", raw_low))
+    )
+    is_permille = (
+        "‰" in raw_str
+        or u_low in {"‰", "permille", "per mille", "千分比", "千分之"}
+        or raw_low.endswith("permille")
+    )
+    has_pct_symbol = (
+        "%" in raw_str
+        or u_low in {"%", "百分比", "percent", "pct"}
+    )
+
+    num_str = re.sub(r"(?i)\s*(?:%|‰|bps|bp|基点|permille|percent|pct|百分比)\s*$", "", raw_str)
+    cleaned_num = parse_number(num_str)
+
+    if is_bps:
+        # 1 bps = 0.01% (e.g. 50 bps == 0.5% == 0.005)
+        pct_val = round(cleaned_num * 0.01, 6)
+    elif is_permille:
+        # 1‰ = 0.1% (e.g. 5‰ == 0.5% == 50 bps == 0.005)
+        pct_val = round(cleaned_num * 0.1, 6)
+    elif has_pct_symbol:
         pct_val = round(cleaned_num, 6)
     elif 0.0 < cleaned_num <= 1.0:
         pct_val = round(cleaned_num * 100.0, 6)
@@ -423,13 +539,198 @@ def normalize_rate(
 
     tax_basis = detect_tax_basis(context_text, explicit_basis)
     return NormalizedQuantity(
-        raw_value=raw_value or (f"{value}{unit}" if unit == "%" else f"{value} {unit}".strip()),
+        raw_value=raw_value or (f"{value}{unit}" if unit in {"%", "‰"} else f"{value} {unit}".strip()),
         value=pct_val,
         canonical_unit="percent",
         dimension="rate",
         comparable_value=pct_val,
         basis=tax_basis,
         operator=operator,
+    )
+
+
+_REQ_THROUGHPUT_DIVISORS: dict[str, float] = {
+    "qps": 1.0,
+    "rps": 1.0,
+    "req/s": 1.0,
+    "req/sec": 1.0,
+    "reqs/s": 1.0,
+    "requests/s": 1.0,
+    "requests/sec": 1.0,
+    "req_per_sec": 1.0,
+    "次/秒": 1.0,
+    "次每秒": 1.0,
+    "笔/秒": 1.0,
+    "条/秒": 1.0,
+    "rpm": 60.0,
+    "req/min": 60.0,
+    "req/m": 60.0,
+    "reqs/min": 60.0,
+    "requests/min": 60.0,
+    "requests/minute": 60.0,
+    "req_per_min": 60.0,
+    "次/分钟": 60.0,
+    "次/分": 60.0,
+    "次每分钟": 60.0,
+    "笔/分钟": 60.0,
+    "rph": 3600.0,
+    "req/h": 3600.0,
+    "req/hr": 3600.0,
+    "reqs/h": 3600.0,
+    "requests/h": 3600.0,
+    "requests/hour": 3600.0,
+    "req_per_hour": 3600.0,
+    "次/小时": 3600.0,
+    "次每小时": 3600.0,
+    "rpd": 86400.0,
+    "req/d": 86400.0,
+    "req/day": 86400.0,
+    "reqs/d": 86400.0,
+    "requests/d": 86400.0,
+    "requests/day": 86400.0,
+    "req_per_day": 86400.0,
+    "次/天": 86400.0,
+    "次/日": 86400.0,
+    "次每天": 86400.0,
+}
+
+_BYTE_THROUGHPUT_FACTORS: dict[str, float] = {
+    "b/s": 1.0,
+    "byte/s": 1.0,
+    "bytes/s": 1.0,
+    "byte_per_sec": 1.0,
+    "kb/s": 1_000.0,
+    "kb/sec": 1_000.0,
+    "mb/s": 1_000_000.0,
+    "mb/sec": 1_000_000.0,
+    "gb/s": 1_000_000_000.0,
+    "gb/sec": 1_000_000_000.0,
+    "kib/s": 1_024.0,
+    "kib/sec": 1_024.0,
+    "mib/s": 1_048_576.0,
+    "mib/sec": 1_048_576.0,
+    "gib/s": 1_073_741_824.0,
+    "gib/sec": 1_073_741_824.0,
+}
+
+_DATA_SIZE_FACTORS: dict[str, float] = {
+    "b": 1.0,
+    "byte": 1.0,
+    "bytes": 1.0,
+    "字节": 1.0,
+    # SI decimal (10^3)
+    "kb": 1_000.0,
+    "kilobyte": 1_000.0,
+    "kilobytes": 1_000.0,
+    "mb": 1_000_000.0,
+    "megabyte": 1_000_000.0,
+    "megabytes": 1_000_000.0,
+    "gb": 1_000_000_000.0,
+    "gigabyte": 1_000_000_000.0,
+    "gigabytes": 1_000_000_000.0,
+    "tb": 1_000_000_000_000.0,
+    "terabyte": 1_000_000_000_000.0,
+    "terabytes": 1_000_000_000_000.0,
+    # IEC binary (2^10)
+    "kib": 1_024.0,
+    "kibibyte": 1_024.0,
+    "kibibytes": 1_024.0,
+    "mib": 1_048_576.0,
+    "mebibyte": 1_048_576.0,
+    "mebibytes": 1_048_576.0,
+    "gib": 1_073_741_824.0,
+    "gibibyte": 1_073_741_824.0,
+    "gibibytes": 1_073_741_824.0,
+    "tib": 1_099_511_627_776.0,
+    "tebibyte": 1_099_511_627_776.0,
+    "tebibytes": 1_099_511_627_776.0,
+}
+
+
+def normalize_throughput(
+    value: float | int | str,
+    unit: str = "qps",
+    *,
+    operator: Operator = Operator.EQ,
+    context_text: str = "",
+    raw_value: Optional[str] = None,
+) -> NormalizedQuantity:
+    """Normalize request throughput (qps/rpm/rph/rpd -> req_per_sec) and byte bandwidth (B/s..GB/s, KiB/s..GiB/s -> byte_per_sec)."""
+    num = parse_number(value)
+    u = unit.strip().lower().replace(" ", "")
+
+    if u in _BYTE_THROUGHPUT_FACTORS:
+        bps = round(num * _BYTE_THROUGHPUT_FACTORS[u], 6)
+        return NormalizedQuantity(
+            raw_value=raw_value or f"{value} {unit}".strip(),
+            value=bps,
+            canonical_unit="byte_per_sec",
+            dimension="throughput",
+            comparable_value=bps,
+            operator=operator,
+        )
+
+    divisor = _REQ_THROUGHPUT_DIVISORS.get(u, 1.0)
+    rps = round(num / divisor, 6)
+    return NormalizedQuantity(
+        raw_value=raw_value or f"{value} {unit}".strip(),
+        value=rps,
+        canonical_unit="req_per_sec",
+        dimension="throughput",
+        comparable_value=rps,
+        operator=operator,
+    )
+
+
+def normalize_data_size(
+    value: float | int | str,
+    unit: str = "B",
+    *,
+    operator: Operator = Operator.EQ,
+    context_text: str = "",
+    raw_value: Optional[str] = None,
+) -> NormalizedQuantity:
+    """Normalize SI (KB/MB/GB = 10^3) and IEC (KiB/MiB/GiB = 2^10) data sizes to canonical bytes."""
+    num = parse_number(value)
+    u = unit.strip().lower().replace(" ", "")
+    factor = _DATA_SIZE_FACTORS.get(u, 1.0)
+    byte_val = round(num * factor, 4)
+    return NormalizedQuantity(
+        raw_value=raw_value or f"{value} {unit}".strip(),
+        value=byte_val,
+        canonical_unit="byte",
+        dimension="data_size",
+        comparable_value=byte_val,
+        operator=operator,
+    )
+
+
+def make_interval_quantity(
+    q_lo: NormalizedQuantity,
+    q_hi: NormalizedQuantity,
+    *,
+    lower_inclusive: bool = True,
+    upper_inclusive: bool = True,
+    raw_value: Optional[str] = None,
+) -> Optional[NormalizedQuantity]:
+    """Fold a compatible lower-bound and upper-bound quantity into a single open/closed interval."""
+    if q_lo.dimension != q_hi.dimension:
+        return None
+    lo_c = q_lo.comparable_value if q_lo.comparable_value is not None else q_lo.value
+    hi_c = q_hi.comparable_value if q_hi.comparable_value is not None else q_hi.value
+    if lo_c is None or hi_c is None or lo_c > hi_c:
+        return None
+    lb = "[" if lower_inclusive else "("
+    rb = "]" if upper_inclusive else ")"
+    return q_lo.model_copy(
+        update={
+            "raw_value": raw_value or f"{lb}{q_lo.raw_value}, {q_hi.raw_value}{rb}",
+            "upper_value": q_hi.value,
+            "comparable_upper": q_hi.comparable_value,
+            "lower_inclusive": lower_inclusive,
+            "upper_inclusive": upper_inclusive,
+            "operator": Operator.BETWEEN,
+        }
     )
 
 
@@ -513,17 +814,124 @@ def _local_operator_segment(text: str, start: int, end: int) -> str:
 
 
 def _first_currency(text: str) -> Optional[re.Match[str]]:
-    """Find a number with an explicit currency prefix or suffix. 分钟 is time, not cents."""
+    """Find a number with an explicit currency prefix or suffix (plus optional /month, /year period). 分钟 is time, not cents."""
     for match in re.finditer(
         r"(?P<prefix>US\$|HK\$|CN¥|¥|￥|\$|€|£|RMB\b|CNY\b|USD\b|EUR\b|GBP\b|HKD\b|JPY\b)?\s*"
         r"(?P<num>\d+(?:,\d{3})*(?:\.\d+)?)\s*"
         r"(?P<unit>万元|万|千元|元|人民币|美元|美金|欧元|英镑|港币|港元|日元|分(?!钟)|"
-        r"CNY\b|RMB\b|USD\b|EUR\b|GBP\b|HKD\b|JPY\b|k\b)?",
+        r"CNY\b|RMB\b|USD\b|EUR\b|GBP\b|HKD\b|JPY\b|k\b)?"
+        r"(?P<period>\s*(?:/\s*(?:year|yr|annum|quarter|qtr|month|mo|week|wk|day|年|季度|季|月|周|天|日)(?![A-Za-z])"
+        r"|\bper\s+(?:year|quarter|month|week|day)\b))?",
         text,
         re.IGNORECASE,
     ):
         if match.group("prefix") or match.group("unit"):
             return match
+    return None
+
+
+_BRACKET_INTERVAL_RE = re.compile(
+    r"(?P<lb>[\[\(])\s*"
+    r"(?P<p1>US\$|HK\$|CN¥|¥|￥|\$|€|£)?\s*"
+    r"(?P<lo>-?\d+(?:,\d{3})*(?:\.\d+)?)\s*"
+    r"(?P<u1>%|‰|bps\b|KiB\b|MiB\b|GiB\b|TiB\b|KB\b|MB\b|GB\b|TB\b|万元|万|千元|k\b)?\s*"
+    r"[,，]\s*"
+    r"(?P<p2>US\$|HK\$|CN¥|¥|￥|\$|€|£)?\s*"
+    r"(?P<hi>-?\d+(?:,\d{3})*(?:\.\d+)?)\s*"
+    r"(?P<u2>%|‰|bps\b|KiB\b|MiB\b|GiB\b|TiB\b|KB\b|MB\b|GB\b|TB\b|万元|万|千元|k\b)?\s*"
+    r"(?P<rb>[\]\)])\s*"
+    r"(?P<tail>个?工作日|自然日|天|日|周|星期|个?月|小时|分钟|毫秒|秒|年|"
+    r"business[_\s-]*days?\b|working[_\s-]*days?\b|calendar[_\s-]*days?\b|days?\b|weeks?\b|months?\b|years?\b|hours?\b|minutes?\b|mins?\b|milliseconds?\b|ms\b|seconds?\b|secs?\b|"
+    r"万元|万|千元|元|人民币|CNY\b|RMB\b|USD\b|EUR\b|GBP\b|HKD\b|JPY\b|"
+    r"%|‰|bps\b|基点|percent\b|pct\b|"
+    r"GiB/s\b|MiB/s\b|KiB/s\b|GB/s\b|MB/s\b|KB/s\b|B/s\b|"
+    r"TiB\b|GiB\b|MiB\b|KiB\b|TB\b|GB\b|MB\b|KB\b|bytes?\b|字节|B\b|"
+    r"qps\b|rps\b|rpm\b|rph\b|rpd\b|requests?/min\b|requests?/sec\b|req/min\b|req/s\b|req/h\b|req/d\b|"
+    r"次/分钟|次/秒|次/小时|次/天|次/日|次)?",
+    re.IGNORECASE,
+)
+
+_THROUGHPUT_UNIT_RE = (
+    r"GiB/s\b|MiB/s\b|KiB/s\b|GB/s\b|MB/s\b|KB/s\b|B/s\b|bytes?/s\b|"
+    r"requests?/sec\b|requests?/s\b|requests?/min\b|requests?/minute\b|requests?/hour\b|requests?/day\b|"
+    r"reqs?/sec\b|reqs?/s\b|reqs?/min\b|reqs?/m\b|reqs?/hr\b|reqs?/h\b|reqs?/day\b|reqs?/d\b|"
+    r"qps\b|rps\b|rpm\b|rph\b|rpd\b|"
+    r"次/分钟|次/分|次/秒|次/小时|次/天|次/日|次每秒|次每分钟|次每小时|次每天|笔/秒|笔/分钟|条/秒"
+)
+
+_DATA_SIZE_UNIT_RE = (
+    r"TiB\b|GiB\b|MiB\b|KiB\b|TB\b|GB\b|MB\b|KB\b|"
+    r"tebibytes?\b|gibibytes?\b|mebibytes?\b|kibibytes?\b|"
+    r"terabytes?\b|gigabytes?\b|megabytes?\b|kilobytes?\b|"
+    r"bytes?\b|字节|(?<![A-Za-z])B\b"
+)
+
+
+def _extract_bracket_interval(
+    text: str,
+    dimension: str,
+) -> Optional[NormalizedQuantity]:
+    """Parse mathematical interval notation `[lo, hi]`, `[lo, hi)`, `(lo, hi]`, `(lo, hi)`."""
+    m = _BRACKET_INTERVAL_RE.search(text)
+    if not m:
+        return None
+    lo_n = parse_number(m.group("lo"))
+    hi_n = parse_number(m.group("hi"))
+    if lo_n > hi_n:
+        return None
+    lb = m.group("lb")
+    rb = m.group("rb")
+    lo_inc = lb == "["
+    hi_inc = rb == "]"
+    u1 = (m.group("u1") or "").strip()
+    u2 = (m.group("u2") or "").strip()
+    tail = (m.group("tail") or "").strip()
+    eff_hi_unit = u2 or tail or u1
+    eff_lo_unit = u1 or eff_hi_unit
+    raw = m.group(0).strip()
+
+    if dimension == "duration":
+        q_lo = normalize_duration(lo_n, eff_lo_unit or "天", operator=Operator.BETWEEN, context_text=text)
+        q_hi = normalize_duration(hi_n, eff_hi_unit or "天", operator=Operator.BETWEEN, context_text=text)
+        return make_interval_quantity(q_lo, q_hi, lower_inclusive=lo_inc, upper_inclusive=hi_inc, raw_value=raw)
+    if dimension == "currency":
+        p1 = (m.group("p1") or "").strip()
+        p2 = (m.group("p2") or "").strip()
+        ctx = f"{p1} {p2} {eff_hi_unit} {text}"
+        q_lo = normalize_currency(lo_n, eff_lo_unit or p1 or p2 or "元", operator=Operator.BETWEEN, context_text=ctx)
+        q_hi = normalize_currency(hi_n, eff_hi_unit or p2 or p1 or "元", operator=Operator.BETWEEN, context_text=ctx)
+        return make_interval_quantity(q_lo, q_hi, lower_inclusive=lo_inc, upper_inclusive=hi_inc, raw_value=raw)
+    if dimension == "rate":
+        q_lo = normalize_rate(lo_n, eff_lo_unit or "%", operator=Operator.BETWEEN, context_text=text)
+        q_hi = normalize_rate(hi_n, eff_hi_unit or "%", operator=Operator.BETWEEN, context_text=text)
+        return make_interval_quantity(q_lo, q_hi, lower_inclusive=lo_inc, upper_inclusive=hi_inc, raw_value=raw)
+    if dimension == "throughput":
+        q_lo = normalize_throughput(lo_n, eff_lo_unit or "qps", operator=Operator.BETWEEN, context_text=text)
+        q_hi = normalize_throughput(hi_n, eff_hi_unit or "qps", operator=Operator.BETWEEN, context_text=text)
+        return make_interval_quantity(q_lo, q_hi, lower_inclusive=lo_inc, upper_inclusive=hi_inc, raw_value=raw)
+    if dimension == "data_size":
+        q_lo = normalize_data_size(lo_n, eff_lo_unit or "B", operator=Operator.BETWEEN, context_text=text)
+        q_hi = normalize_data_size(hi_n, eff_hi_unit or "B", operator=Operator.BETWEEN, context_text=text)
+        return make_interval_quantity(q_lo, q_hi, lower_inclusive=lo_inc, upper_inclusive=hi_inc, raw_value=raw)
+    if dimension in {"count", "score"}:
+        unit_name = "score" if dimension == "score" else "count"
+        q_lo = NormalizedQuantity(
+            raw_value=f"{lo_n:g}",
+            value=lo_n,
+            canonical_unit=unit_name,
+            dimension=dimension,
+            comparable_value=lo_n,
+            operator=Operator.BETWEEN,
+        )
+        q_hi = NormalizedQuantity(
+            raw_value=f"{hi_n:g}",
+            value=hi_n,
+            canonical_unit=unit_name,
+            dimension=dimension,
+            comparable_value=hi_n,
+            operator=Operator.BETWEEN,
+        )
+        return make_interval_quantity(q_lo, q_hi, lower_inclusive=lo_inc, upper_inclusive=hi_inc, raw_value=raw)
     return None
 
 
@@ -544,13 +952,21 @@ def extract_quantity_from_clause(
     # Strip parenthetical equivalent glosses like "（即 2000 元）" while keeping tax markers like "（含税）"
     cleaned_no_gloss = re.sub(r"[（(]\s*(?:即|约|折合)[^）)]*[）)]", "", cleaned)
 
+    # Check mathematical open/half-open/closed bracket interval notation `[0, 100)`, `(a, b]`
+    bracket_q = _extract_bracket_interval(cleaned_no_gloss, dimension)
+    if bracket_q is not None:
+        return bracket_q
+
     if dimension == "duration":
-        # Check closed interval ranges first (e.g. "7~14 个工作日", "between 7 and 30 days", "7-14天")
+        # Check closed interval ranges first (e.g. "7~14 个工作日", "between 7 and 30 days", "7-14d")
         m_rng = re.search(
-            r"(?<!\d[-/])(?<!\d)(?:between\s+)?(?P<lo>\d+(?:\.\d+)?)\s*(?:~|～|[-—–]|至|到|\band\b)\s*"
+            r"(?<!\d[-/])(?<![A-Za-z0-9])(?:between\s+)?(?P<lo>\d+(?:\.\d+)?)\s*(?:~|～|[-—–]|至|到|\band\b)\s*"
             r"(?P<hi>\d+(?:\.\d+)?)\s*(?P<unit>个?工作日|自然日|天|日|周|星期|个?月|小时|分钟|毫秒|秒|年|"
-            r"business[_\s-]*days?\b|working[_\s-]*days?\b|calendar[_\s-]*days?\b|days?\b|"
-            r"weeks?\b|months?\b|years?\b|hours?\b|minutes?\b|mins?\b|milliseconds?\b|ms\b|seconds?\b|secs?\b)",
+            r"business[_\s-]*days?(?![A-Za-z])|working[_\s-]*days?(?![A-Za-z])|calendar[_\s-]*days?(?![A-Za-z])|"
+            r"days?(?![A-Za-z])|weeks?(?![A-Za-z])|months?(?![A-Za-z])|years?(?![A-Za-z])|"
+            r"hours?(?![A-Za-z])|hrs?(?![A-Za-z])|minutes?(?![A-Za-z])|mins?(?![A-Za-z])|"
+            r"milliseconds?(?![A-Za-z])|ms(?![A-Za-z])|seconds?(?![A-Za-z])|secs?(?![A-Za-z])|"
+            r"wks?(?![A-Za-z])|[shdw](?![A-Za-z]))",
             cleaned_no_gloss,
             re.IGNORECASE,
         )
@@ -562,19 +978,15 @@ def extract_quantity_from_clause(
                 op_seg = _local_operator_segment(cleaned_no_gloss, m_rng.start(), m_rng.end())
                 q_lo = normalize_duration(lo_f, m_rng.group("unit"), operator=Operator.BETWEEN, context_text=op_seg)
                 q_hi = normalize_duration(hi_f, m_rng.group("unit"), operator=Operator.BETWEEN, context_text=op_seg)
-                return q_lo.model_copy(
-                    update={
-                        "raw_value": m_rng.group(0).strip(),
-                        "upper_value": q_hi.value,
-                        "comparable_upper": q_hi.comparable_value,
-                        "operator": Operator.BETWEEN,
-                    }
-                )
+                return make_interval_quantity(q_lo, q_hi, raw_value=m_rng.group(0).strip())
 
         m = re.search(
-            r"(\d+(?:\.\d+)?)\s*(个?工作日|自然日|天|日|周|星期|个?月|小时|分钟|毫秒|秒|年|"
-            r"business[_\s-]*days?\b|working[_\s-]*days?\b|calendar[_\s-]*days?\b|days?\b|"
-            r"weeks?\b|months?\b|years?\b|hours?\b|minutes?\b|mins?\b|milliseconds?\b|ms\b|seconds?\b|secs?\b)",
+            r"(?<![A-Za-z0-9])(\d+(?:\.\d+)?)\s*(个?工作日|自然日|天|日|周|星期|个?月|小时|分钟|毫秒|秒|年|"
+            r"business[_\s-]*days?(?![A-Za-z])|working[_\s-]*days?(?![A-Za-z])|calendar[_\s-]*days?(?![A-Za-z])|"
+            r"days?(?![A-Za-z])|weeks?(?![A-Za-z])|months?(?![A-Za-z])|years?(?![A-Za-z])|"
+            r"hours?(?![A-Za-z])|hrs?(?![A-Za-z])|minutes?(?![A-Za-z])|mins?(?![A-Za-z])|"
+            r"milliseconds?(?![A-Za-z])|ms(?![A-Za-z])|seconds?(?![A-Za-z])|secs?(?![A-Za-z])|"
+            r"wks?(?![A-Za-z])|[shdw](?![A-Za-z]))",
             cleaned_no_gloss,
             re.IGNORECASE,
         )
@@ -621,14 +1033,7 @@ def extract_quantity_from_clause(
             q_lo = normalize_currency(lo_n, eff_u1, operator=Operator.BETWEEN, context_text=ctx_c)
             q_hi = normalize_currency(hi_n, eff_u2, operator=Operator.BETWEEN, context_text=ctx_c)
             if (q_lo.value or 0.0) < (q_hi.value or 0.0):
-                return q_lo.model_copy(
-                    update={
-                        "raw_value": cr.group(0).strip(),
-                        "upper_value": q_hi.value,
-                        "comparable_upper": q_hi.comparable_value,
-                        "operator": Operator.BETWEEN,
-                    }
-                )
+                return make_interval_quantity(q_lo, q_hi, raw_value=cr.group(0).strip())
 
         if matched_curr is None:
             return None
@@ -636,7 +1041,10 @@ def extract_quantity_from_clause(
         op = normalize_operator(op_seg, default=default_operator)
         prefix = (matched_curr.group("prefix") or "").strip()
         unit = (matched_curr.group("unit") or "").strip()
+        period_str = (matched_curr.group("period") or "").strip()
         eff_unit = unit or prefix or "元"
+        if period_str:
+            eff_unit = f"{eff_unit}{period_str}"
         return normalize_currency(
             matched_curr.group("num"),
             eff_unit,
@@ -647,8 +1055,8 @@ def extract_quantity_from_clause(
 
     if dimension == "rate":
         m_rr = re.search(
-            r"(?:between\s+)?(?P<lo>\d+(?:\.\d+)?)\s*%?\s*(?:~|～|[-—–]|至|到|\band\b)\s*"
-            r"(?P<hi>\d+(?:\.\d+)?)\s*(?P<unit>%|百分比|percent\b|pct\b)",
+            r"(?:between\s+)?(?P<lo>\d+(?:\.\d+)?)\s*(?:%|‰|bps)?\s*(?:~|～|[-—–]|至|到|\band\b)\s*"
+            r"(?P<hi>\d+(?:\.\d+)?)\s*(?P<unit>%|‰|bps\b|基点|百分比|percent\b|pct\b|permille\b)",
             cleaned_no_gloss,
             re.IGNORECASE,
         )
@@ -658,16 +1066,27 @@ def extract_quantity_from_clause(
             if lo_r < hi_r:
                 q_lo = normalize_rate(lo_r, m_rr.group("unit"), operator=Operator.BETWEEN, context_text=cleaned)
                 q_hi = normalize_rate(hi_r, m_rr.group("unit"), operator=Operator.BETWEEN, context_text=cleaned)
-                return q_lo.model_copy(
-                    update={
-                        "raw_value": m_rr.group(0).strip(),
-                        "upper_value": q_hi.value,
-                        "comparable_upper": q_hi.comparable_value,
-                        "operator": Operator.BETWEEN,
-                    }
-                )
+                return make_interval_quantity(q_lo, q_hi, raw_value=m_rr.group(0).strip())
 
-        m = re.search(r"(?<![%A-Za-z0-9_.])(\d+(?:\.\d+)?)\s*(%|百分比|percent|pct)", cleaned_no_gloss, re.IGNORECASE)
+        # Chinese fractional prefix: "千分之 5" (permille) / "万分之 50" (bps)
+        m_zh_frac = re.search(r"(千分之|万分之)\s*(\d+(?:\.\d+)?)", cleaned_no_gloss)
+        if m_zh_frac:
+            op_seg = _local_operator_segment(cleaned_no_gloss, m_zh_frac.start(), m_zh_frac.end())
+            op = normalize_operator(op_seg, default=default_operator)
+            u_zh = "‰" if m_zh_frac.group(1) == "千分之" else "bps"
+            return normalize_rate(
+                m_zh_frac.group(2),
+                u_zh,
+                operator=op,
+                context_text=cleaned,
+                raw_value=m_zh_frac.group(0).strip(),
+            )
+
+        m = re.search(
+            r"(?<![%‰A-Za-z0-9_.])(\d+(?:\.\d+)?)\s*(%|‰|bps\b|bp\b|基点|百分比|percent\b|pct\b|permille\b)",
+            cleaned_no_gloss,
+            re.IGNORECASE,
+        )
         if m:
             op_seg = _local_operator_segment(cleaned_no_gloss, m.start(), m.end())
             op = normalize_operator(op_seg, default=default_operator)
@@ -697,10 +1116,90 @@ def extract_quantity_from_clause(
             )
         return None
 
-    if dimension == "count":
+    if dimension == "throughput":
+        m_tr = re.search(
+            rf"(?:between\s+)?(?P<lo>\d+(?:,\d{{3}})*(?:\.\d+)?)\s*(?:~|～|[-—–]|至|到|\band\b)\s*"
+            rf"(?P<hi>\d+(?:,\d{{3}})*(?:\.\d+)?)\s*(?P<unit>{_THROUGHPUT_UNIT_RE})",
+            cleaned_no_gloss,
+            re.IGNORECASE,
+        )
+        if m_tr:
+            q_lo = normalize_throughput(m_tr.group("lo"), m_tr.group("unit"), operator=Operator.BETWEEN, context_text=cleaned)
+            q_hi = normalize_throughput(m_tr.group("hi"), m_tr.group("unit"), operator=Operator.BETWEEN, context_text=cleaned)
+            if (q_lo.comparable_value or 0.0) < (q_hi.comparable_value or 0.0):
+                return make_interval_quantity(q_lo, q_hi, raw_value=m_tr.group(0).strip())
+
         m = re.search(
-            r"(\d+(?:,\d{3})*(?:\.\d+)?)\s*(次/分钟|次/秒|次|笔|条|个|位|字符|项|"
-            r"rpm|qps|requests?/min|requests?|attempts?|retries|chars?|characters?|items?|times?)",
+            rf"(\d+(?:,\d{{3}})*(?:\.\d+)?)\s*({_THROUGHPUT_UNIT_RE})",
+            cleaned_no_gloss,
+            re.IGNORECASE,
+        )
+        if not m:
+            return None
+        op_seg = _local_operator_segment(cleaned_no_gloss, m.start(), m.end())
+        op = normalize_operator(op_seg, default=default_operator)
+        return normalize_throughput(
+            m.group(1),
+            m.group(2),
+            operator=op,
+            context_text=cleaned,
+            raw_value=m.group(0).strip(),
+        )
+
+    if dimension == "data_size":
+        m_dsr = re.search(
+            rf"(?:between\s+)?(?P<lo>\d+(?:,\d{{3}})*(?:\.\d+)?)\s*(?P<u1>{_DATA_SIZE_UNIT_RE})?\s*(?:~|～|[-—–]|至|到|\band\b)\s*"
+            rf"(?P<hi>\d+(?:,\d{{3}})*(?:\.\d+)?)\s*(?P<u2>{_DATA_SIZE_UNIT_RE})(?!/)",
+            cleaned_no_gloss,
+            re.IGNORECASE,
+        )
+        if m_dsr:
+            u2 = m_dsr.group("u2")
+            u1 = m_dsr.group("u1") or u2
+            q_lo = normalize_data_size(m_dsr.group("lo"), u1, operator=Operator.BETWEEN, context_text=cleaned)
+            q_hi = normalize_data_size(m_dsr.group("hi"), u2, operator=Operator.BETWEEN, context_text=cleaned)
+            if (q_lo.comparable_value or 0.0) < (q_hi.comparable_value or 0.0):
+                return make_interval_quantity(q_lo, q_hi, raw_value=m_dsr.group(0).strip())
+
+        m = re.search(
+            rf"(\d+(?:,\d{{3}})*(?:\.\d+)?)\s*({_DATA_SIZE_UNIT_RE})(?!/)",
+            cleaned_no_gloss,
+            re.IGNORECASE,
+        )
+        if not m:
+            return None
+        op_seg = _local_operator_segment(cleaned_no_gloss, m.start(), m.end())
+        op = normalize_operator(op_seg, default=default_operator)
+        return normalize_data_size(
+            m.group(1),
+            m.group(2),
+            operator=op,
+            context_text=cleaned,
+            raw_value=m.group(0).strip(),
+        )
+
+    if dimension == "count":
+        # Explicit throughput units (qps/rpm/rph/rpd/次/秒/次/分钟/MB/s/KB/s) MUST normalize as throughput
+        # so 100 次/秒 (100.0) != 100 次/分钟 (1.6667) and 100 qps == 6000 rpm!
+        m_tp = re.search(
+            rf"(\d+(?:,\d{{3}})*(?:\.\d+)?)\s*({_THROUGHPUT_UNIT_RE})",
+            cleaned_no_gloss,
+            re.IGNORECASE,
+        )
+        if m_tp:
+            op_seg = _local_operator_segment(cleaned_no_gloss, m_tp.start(), m_tp.end())
+            op = normalize_operator(op_seg, default=default_operator)
+            return normalize_throughput(
+                m_tp.group(1),
+                m_tp.group(2),
+                operator=op,
+                context_text=cleaned,
+                raw_value=m_tp.group(0).strip(),
+            )
+
+        m = re.search(
+            r"(\d+(?:,\d{3})*(?:\.\d+)?)\s*(次|笔|条|个|位|字符|项|"
+            r"requests?|attempts?|retries|chars?|characters?|items?|times?)",
             cleaned_no_gloss,
             re.IGNORECASE,
         )

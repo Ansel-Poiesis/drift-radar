@@ -41,7 +41,7 @@
     <!-- Wordmark -->
     <text x="78" y="34" font-family="'Segoe UI', -apple-system, BlinkMacSystemFont, sans-serif" font-size="40" font-weight="750" letter-spacing="-0.03em" fill="#17171a">DriftRadar</text>
     <rect x="284" y="9" width="64" height="24" rx="12" fill="#eff6ff" stroke="#bfdbfe"/>
-    <text x="316" y="25" text-anchor="middle" font-family="'Cascadia Code', Consolas, monospace" font-size="12.5" font-weight="650" fill="#1d4ed8">v2.3.0</text>
+    <text x="316" y="25" text-anchor="middle" font-family="'Cascadia Code', Consolas, monospace" font-size="12.5" font-weight="650" fill="#1d4ed8">v3.0.0</text>
     <text x="78" y="59" font-family="'Segoe UI', -apple-system, BlinkMacSystemFont, sans-serif" font-size="16" font-weight="500" fill="#46464f">Cross-Medium Business Invariant &amp; Contradiction Compiler</text>
   </g>
 
@@ -54,14 +54,14 @@
     <rect x="0" y="0" width="122" height="28" rx="6" fill="#ffffff" stroke="#d4d1c4"/>
     <text x="61" y="18" text-anchor="middle" fill="#17171a">13 Media · AST</text>
 
-    <rect x="132" y="0" width="114" height="28" rx="6" fill="#eff6ff" stroke="#bfdbfe"/>
-    <text x="189" y="18" text-anchor="middle" fill="#1d4ed8">Z3 SMT Prover</text>
+    <rect x="132" y="0" width="118" height="28" rx="6" fill="#eff6ff" stroke="#bfdbfe"/>
+    <text x="191" y="18" text-anchor="middle" fill="#1d4ed8">Z3 SMT 2.0</text>
 
-    <rect x="256" y="0" width="122" height="28" rx="6" fill="#fef2f2" stroke="#fecaca"/>
-    <text x="317" y="18" text-anchor="middle" fill="#b91c1c">UNSAT Deadlocks</text>
+    <rect x="260" y="0" width="128" height="28" rx="6" fill="#f0fdf4" stroke="#bbf7d0"/>
+    <text x="324" y="18" text-anchor="middle" fill="#166534">2PC Atomic Patch</text>
 
-    <rect x="388" y="0" width="114" height="28" rx="6" fill="#f0fdf4" stroke="#bbf7d0"/>
-    <text x="445" y="18" text-anchor="middle" fill="#166534">git-apply Diff</text>
+    <rect x="398" y="0" width="126" height="28" rx="6" fill="#fef2f2" stroke="#fecaca"/>
+    <text x="461" y="18" text-anchor="middle" fill="#b91c1c">Zero-Trust MCP</text>
   </g>
 
   <!-- Right Architectural Mini-Diagram -->

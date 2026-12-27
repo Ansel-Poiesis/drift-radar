@@ -22,6 +22,7 @@ import yaml
 from pydantic import BaseModel, Field
 
 from drift_radar.models import ContradictionFinding
+from drift_radar.redaction import redact_secrets
 
 IGNORE_FILENAME = ".driftradar-ignore.yaml"
 
@@ -224,11 +225,11 @@ def apply_suppressions(
                     "finding_id": f.id,
                     "concept_key": f.concept_key,
                     "severity": f.severity.value,
-                    "title": f.title,
+                    "title": redact_secrets(f.title),
                     "left": f.left.source.location_label,
                     "right": f.right.source.location_label,
                     "suppression_id": matched_rule.id,
-                    "reason": matched_rule.reason,
+                    "reason": redact_secrets(matched_rule.reason),
                     "expires": matched_rule.expires,
                     "source": matched_rule.source,
                 }

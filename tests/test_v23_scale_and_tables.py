@@ -291,7 +291,7 @@ class TestV23ScaleTablesAndBlame(unittest.TestCase):
     def test_benchmark_v23_eight_scenarios_all_perfect(self) -> None:
         payload = run_benchmark_suite()
         sm = payload["summary"]
-        self.assertEqual(sm["scenario_count"], 8)
+        self.assertGreaterEqual(sm["scenario_count"], 8)
         self.assertEqual(sm["micro_precision"], 1.0)
         self.assertEqual(sm["micro_recall"], 1.0)
         self.assertEqual(sm["micro_f1"], 1.0)

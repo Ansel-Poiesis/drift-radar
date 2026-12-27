@@ -1,4 +1,4 @@
-"""Lazy-loading Typer CLI entrypoint for DriftRadar v2.3 (`scan`, `watch`, `init`, `demo`, `doctor`, `benchmark`, `trend`, `suppress`, `serve`, `mcp`).
+"""Lazy-loading Typer CLI entrypoint for DriftRadar v3.0 (`scan`, `watch`, `init`, `demo`, `doctor`, `benchmark`, `trend`, `suppress`, `baseline`, `patch`, `serve`, `mcp`).
 
 Heavy compiler, Z3 SMT, parser, and web modules are imported lazily inside each
 subcommand so lightweight commands (`--help`, `doctor`, `suppress`, `trend`) keep
@@ -16,12 +16,38 @@ from rich.console import Console
 
 app = typer.Typer(
     name="drift-radar",
-    help="DriftRadar v2.3 — 跨介质企业业务不变量与自相矛盾编译器（AST + Z3 SMT + 表格/区间/跨概念断言 + Web 工作台）",
+    help="DriftRadar v3.0 — 跨介质企业业务不变量与自相矛盾编译器（AST + 线程隔离 Z3 SMT + 2PC 原子补丁 + 棘轮治理 + Web 工作台）",
     no_args_is_help=True,
     add_completion=False,
 )
 suppress_app = typer.Typer(help="管理带到期日的项目豁免台账（.driftradar-ignore.yaml）")
+baseline_app = typer.Typer(help="管理 Drift Ratchet 只缩不增基线快照")
+patch_app = typer.Typer(help="管理 2PC 原子补丁事务记录与字节级回滚")
 app.add_typer(suppress_app, name="suppress")
+app.add_typer(baseline_app, name="baseline")
+app.add_typer(patch_app, name="patch")
+
+
+def _version_callback(value: bool) -> None:
+    if value:
+        from drift_radar import __version__
+
+        typer.echo(f"DriftRadar {__version__}")
+        raise typer.Exit()
+
+
+@app.callback()
+def _root_callback(
+    version: bool = typer.Option(
+        False,
+        "--version",
+        "-V",
+        callback=_version_callback,
+        is_eager=True,
+        help="显示 DriftRadar 版本号并退出",
+    ),
+) -> None:
+    """DriftRadar v3.0 命令行入口。"""
 
 
 def _project_root() -> Path:
@@ -48,7 +74,7 @@ def scan_command(
     invariants_out: Optional[Path] = typer.Option(
         None,
         "--invariants-out",
-        help="导出 invariants.v1.json 跨项目契约（供 PR-Autopsy / ToxiLLM 等下游消费）",
+        help="导出 invariants.v1.json 跨项目契约（供 CiteFlow / PR-Autopsy / ToxiLLM 等下游消费）",
     ),
     patch_out: Optional[Path] = typer.Option(
         None,
@@ -80,6 +106,11 @@ def scan_command(
         "--cache",
         help="启用 WAL 增量文件哈希缓存（.driftradar/cache.db），大幅加速大仓二次扫描",
     ),
+    cache_dir: Optional[Path] = typer.Option(
+        None,
+        "--cache-dir",
+        help="指定外部缓存目录（只读扫描目标仓时不会向目标仓写入 .driftradar）",
+    ),
     no_gitignore: bool = typer.Option(
         False,
         "--no-gitignore",
@@ -98,7 +129,12 @@ def scan_command(
     apply_patch: bool = typer.Option(
         False,
         "--apply",
-        help="将自动对齐补丁原子写回漂移文件（配合 --dry-run 仅预演不写盘）",
+        help="将自动对齐补丁通过 2PC 原子事务写回漂移文件（配合 --dry-run 仅预演不写盘）",
+    ),
+    select: Optional[list[str]] = typer.Option(
+        None,
+        "--select",
+        help="仅对指定 Finding ID 或指纹应用补丁（可重复传入多次）",
     ),
     dry_run: bool = typer.Option(
         False,
@@ -109,6 +145,12 @@ def scan_command(
         False,
         "--record",
         help="将本次扫描快照写入 `.driftradar/history.db` 供 `drift-radar trend` 追踪",
+    ),
+    ratchet: Optional[Path] = typer.Option(
+        None,
+        "--ratchet",
+        help="Drift Ratchet 基线 JSON 路径（存在新增或严重度升级冲突时默认返回非零退出码；可配合 --fail-on 调整阈值）",
+        exists=True,
     ),
     fail_on: str = typer.Option(
         "none",
@@ -138,6 +180,7 @@ def scan_command(
         open_discovery=open_discovery,
         use_cache=cache,
         respect_gitignore=not no_gitignore,
+        cache_dir=cache_dir,
     )
     report = compiler.scan(target)
     repo_dir = target if target.is_dir() else target.parent
@@ -157,12 +200,35 @@ def scan_command(
     if blame and report.findings:
         enrich_report_with_git_blame(report, repo_root=repo_dir)
 
+    ratchet_regressions = None
+    if ratchet is not None:
+        from drift_radar.history import evaluate_ratchet, load_ratchet_baseline
+
+        try:
+            base_data = load_ratchet_baseline(ratchet)
+        except Exception as exc:
+            typer.echo(f"加载 Ratchet 基线失败: {exc}", err=True)
+            raise typer.Exit(code=2) from exc
+        ratchet_summary, ratchet_regressions = evaluate_ratchet(
+            report,
+            base_data,
+            baseline_path=ratchet.as_posix(),
+        )
+        report.ratchet_summary = ratchet_summary
+
     console = Console()
 
     if not quiet:
         from drift_radar.reporter import render_rich_terminal
 
         render_rich_terminal(report, console=console)
+        if report.ratchet_summary is not None:
+            rs = report.ratchet_summary
+            badge = "[green]PASS[/green]" if rs["ratchet_passed"] else "[red]REGRESSION[/red]"
+            console.print(
+                f"[bold]Drift Ratchet[/bold] ({badge}): "
+                f"新增 {rs['new_count']} / 升级 {rs['upgraded_count']} / 已修复 {rs['resolved_count']} / 存量 {rs['unchanged_count']}"
+            )
 
     if json_out is not None:
         from drift_radar.reporter import write_json_report
@@ -195,7 +261,7 @@ def scan_command(
     if patch_out is not None:
         from drift_radar.patcher import write_patch_file
 
-        saved, diff_txt = write_patch_file(report, patch_out)
+        saved, diff_txt = write_patch_file(report, patch_out, select_ids=select)
         if not quiet:
             note = "（无自动补丁）" if not diff_txt.strip() else ""
             console.print(f"[dim]Unified Diff 补丁已写入: {saved.as_posix()} {note}[/dim]")
@@ -217,16 +283,26 @@ def scan_command(
     if apply_patch:
         from drift_radar.patcher import apply_report_patches
 
-        res = apply_report_patches(report, dry_run=dry_run)
+        res = apply_report_patches(report, dry_run=dry_run, select_ids=select)
         if not quiet:
-            mode = "预演 (dry-run)" if res.dry_run else "原子写回"
-            console.print(
-                f"[bold cyan]补丁{mode}:[/bold cyan] "
-                f"涉及文件 {len(res.files_modified)} 个，生效编辑 {res.edits_applied} 处，跳过 {res.edits_skipped} 处"
-            )
-            if res.skipped_reasons:
-                for reason in res.skipped_reasons:
-                    console.print(f"  [yellow]- {reason}[/yellow]")
+            if res.rolled_back:
+                console.print(
+                    f"[bold red]补丁 2PC 原子写回失败并已全量回滚 (tx={res.tx_id or '-'}):[/bold red] "
+                    "已恢复全部文件至写前字节状态"
+                )
+                for err in (res.errors or res.verification_errors):
+                    console.print(f"  [red]- {err}[/red]")
+            else:
+                mode = "预演 (dry-run)" if res.dry_run else f"2PC 原子写回 (tx={res.tx_id or '-'})"
+                console.print(
+                    f"[bold cyan]补丁{mode}:[/bold cyan] "
+                    f"涉及文件 {len(res.files_modified)} 个，生效编辑 {res.edits_applied} 处，跳过 {res.edits_skipped} 处"
+                )
+                if res.skipped_reasons:
+                    for reason in res.skipped_reasons:
+                        console.print(f"  [yellow]- {reason}[/yellow]")
+        if res.rolled_back:
+            raise typer.Exit(code=1)
 
     threshold_key = fail_on.strip().lower()
     if threshold_key != "none":
@@ -236,8 +312,82 @@ def scan_command(
             raise typer.BadParameter(
                 f"无效 --fail-on 值: {fail_on}，可选 none|low|medium|high|critical"
             ) from exc
-        if any(SEVERITY_RANK[f.severity] >= SEVERITY_RANK[threshold] for f in report.findings):
+        gate_findings = ratchet_regressions if ratchet_regressions is not None else report.findings
+        if any(SEVERITY_RANK[f.severity] >= SEVERITY_RANK[threshold] for f in gate_findings):
             raise typer.Exit(code=1)
+    elif report.ratchet_summary is not None and not report.ratchet_summary.get("ratchet_passed", True):
+        raise typer.Exit(code=1)
+
+
+@baseline_app.command("snapshot")
+def baseline_snapshot(
+    target: Path = typer.Argument(..., help="待生成棘轮基线的项目目录", exists=True),
+    out: Path = typer.Option(..., "--out", "-o", help="输出基线快照 JSON 路径"),
+    open_discovery: bool = typer.Option(False, "--open-discovery", help="启用零配置开放域聚类"),
+    cache: bool = typer.Option(False, "--cache", help="启用增量文件缓存"),
+    cache_dir: Optional[Path] = typer.Option(None, "--cache-dir", help="指定外部缓存目录"),
+) -> None:
+    """扫描目标目录并原子导出 Drift Ratchet 只缩不增基线快照（`ratchet.v1`）。"""
+    from drift_radar.engine import DriftCompiler
+    from drift_radar.history import write_ratchet_baseline
+
+    compiler = DriftCompiler(open_discovery=open_discovery, use_cache=cache, cache_dir=cache_dir)
+    report = compiler.scan(target)
+    saved = write_ratchet_baseline(report, out)
+    Console().print(
+        f"[green]已导出 Drift Ratchet 基线快照:[/green] {saved.as_posix()} "
+        f"（共记录 {len(report.findings)} 处存量冲突指纹）"
+    )
+
+
+@patch_app.command("rollback")
+def patch_rollback(
+    tx_id: Optional[str] = typer.Argument(None, help="待回滚的事务编号（省略则回滚最近一次已提交事务）"),
+    target: Path = typer.Option(Path("."), "--target", help="目标项目根目录", exists=True),
+) -> None:
+    """按 `.driftradar/tx/<tx_id>/` 快照逐字节原子回滚 2PC 补丁写回。"""
+    from drift_radar.patcher import rollback_transaction
+
+    root_dir = target.resolve() if target.is_dir() else target.resolve().parent
+    try:
+        res = rollback_transaction(root_dir, tx_id=tx_id)
+    except Exception as exc:
+        Console().print(f"[red]回滚失败:[/red] {exc}")
+        raise typer.Exit(code=1) from exc
+    Console().print(
+        f"[green]已回滚事务 {res['tx_id']}:[/green] 恢复 {len(res['restored_files'])} 个文件 "
+        f"({', '.join(res['restored_files'])})"
+    )
+
+
+@patch_app.command("list")
+def patch_list(
+    target: Path = typer.Argument(Path("."), help="目标项目根目录", exists=True),
+) -> None:
+    """列出 `.driftradar/tx/` 中的 2PC 原子补丁事务记录。"""
+    from rich.table import Table
+
+    from drift_radar.patcher import list_transactions
+
+    root_dir = target.resolve() if target.is_dir() else target.resolve().parent
+    txs = list_transactions(root_dir)
+    console = Console()
+    if not txs:
+        console.print("[dim]当前目录尚无 2PC 补丁事务记录。[/dim]")
+        return
+    tbl = Table(title="DriftRadar 2PC 补丁事务台账", show_header=True)
+    tbl.add_column("TX ID", style="cyan")
+    tbl.add_column("时间")
+    tbl.add_column("状态")
+    tbl.add_column("文件数", justify="right")
+    for tx in txs:
+        tbl.add_row(
+            str(tx.get("tx_id", "")),
+            str(tx.get("created_at", "")),
+            str(tx.get("status", "")),
+            str(len(tx.get("files") or [])),
+        )
+    console.print(tbl)
 
 
 @app.command("watch")
@@ -269,7 +419,7 @@ def watch_command(
 
     def _finding_sigs(rep) -> dict[str, str]:
         return {
-            f"{f.concept_key}|{f.conflict_type.value}|{f.left.source.path}|{f.right.source.path}": f.title
+            (f.fingerprint or f"{f.concept_key}|{f.conflict_type.value}|{f.left.source.path}|{f.right.source.path}"): f.title
             for f in rep.findings
         }
 
@@ -405,7 +555,7 @@ def benchmark_command(
     json_out: Optional[Path] = typer.Option(None, "--json-out", help="导出 Benchmark JSON 结果路径"),
     md_out: Optional[Path] = typer.Option(None, "--md-out", help="导出 Benchmark Markdown 表格路径"),
 ) -> None:
-    """运行多场景企业级 Benchmark 套件并输出精确率 / 召回率 / F1 / 耗时实测报告。"""
+    """运行 15 场景企业级 Benchmark 套件并输出精确率 / 召回率 / F1 / 耗时实测报告。"""
     from drift_radar.benchmark import run_benchmark_cli
 
     run_benchmark_cli(json_out=json_out, md_out=md_out)
@@ -527,11 +677,11 @@ def suppress_remove(
 
 @app.command("serve")
 def serve_command(
-    target: Optional[Path] = typer.Argument(None, help="启动时默认预加载的目录（默认内置 Acme 样例）"),
+    target: Optional[Path] = typer.Argument(None, help="启动时默认预加载的目录（默认内置 Acme 样例，并锁定沙箱根目录）"),
     host: str = typer.Option("127.0.0.1", "--host", help="监听地址"),
     port: int = typer.Option(8785, "--port", help="监听端口"),
 ) -> None:
-    """启动本地交互式 Web 工作台（扫仓 / 拖拽体检 / 冲突拓扑图 / Z3 反例沙盒 / 豁免签收 / 漂移趋势）。"""
+    """启动本地交互式 Web 工作台（沙箱隔离 / 冲突拓扑图 / Z3 反例沙盒 / 2PC 补丁 / 豁免签收 / 漂移趋势）。"""
     try:
         from drift_radar.web import run_server
     except ImportError as exc:
@@ -684,7 +834,7 @@ def doctor_command(
 
 @app.command("mcp")
 def mcp_command() -> None:
-    """启动零依赖只读 JSON-RPC 2.0 stdio MCP Server，供 Claude Code / Cursor / Codex 直接调用。"""
+    """启动零依赖沙箱只读 JSON-RPC 2.0 stdio MCP Server，供 Claude Code / Cursor / Codex 直接调用。"""
     from drift_radar.mcp_server import serve_stdio
 
     serve_stdio()

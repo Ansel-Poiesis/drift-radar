@@ -8,15 +8,23 @@ external dependencies on Python 3.11+.
 from __future__ import annotations
 
 import re
-import tomllib
+try:
+    import tomllib  # type: ignore[import-not-found]
+except ModuleNotFoundError:
+    try:
+        import tomli as tomllib  # type: ignore[import-not-found]
+    except ModuleNotFoundError:
+        tomllib = None  # type: ignore[assignment]
 from pathlib import Path
 from typing import Any, Optional
 
 from drift_radar.concepts import ConceptRegistry, ConceptSpec
-from drift_radar.conditions import deduplicate_conditions, extract_text_conditions
-from drift_radar.extractors.base import BaseExtractor, rel_posix_path
+from drift_radar.conditions import deduplicate_conditions, extract_text_conditions, predicates_to_expr
+from drift_radar.extractors.base import BaseExtractor, LineOffsetIndex, rel_posix_path
 from drift_radar.extractors.ts_js import _build_quantity, _camel_to_snake, _parse_literal
 from drift_radar.models import ArtifactSource, AtomicInvariant, ConditionPredicate, MediumType, Operator
+from drift_radar.redaction import is_sensitive_key, redact_secrets
+from drift_radar.symbol_table import parse_env_placeholder
 
 IGNORED_TOML_NAMES = {
     "pyproject.toml",
@@ -81,7 +89,11 @@ class TomlConfigExtractor(BaseExtractor):
         root_dir: Path,
         registry: ConceptRegistry,
     ) -> list[AtomicInvariant]:
-        raw_text = path.read_text(encoding="utf-8-sig")
+        if tomllib is None:
+            return []
+        raw_text_exact = path.read_bytes().decode("utf-8", errors="replace")
+        line_index = LineOffsetIndex(raw_text_exact)
+        raw_text = raw_text_exact.removeprefix("\ufeff")
         raw_lines = raw_text.splitlines()
         rel_path = rel_posix_path(path, root_dir)
 
@@ -142,6 +154,8 @@ class TomlConfigExtractor(BaseExtractor):
         def _walk(obj: dict[str, Any], trail: list[str]) -> None:
             section_name = ".".join(trail)
             for k, v in obj.items():
+                if is_sensitive_key(str(k)):
+                    continue
                 if isinstance(v, dict):
                     _walk(v, trail + [str(k)])
                     continue
@@ -157,15 +171,22 @@ class TomlConfigExtractor(BaseExtractor):
                 raw_line = raw_lines[lno - 1] if 1 <= lno <= len(raw_lines) else f"{k} = {v}"
                 comment = ""
                 if "#" in raw_line:
-                    comment = raw_line.split("#", 1)[1].strip()
+                    comment = redact_secrets(raw_line.split("#", 1)[1].strip())
 
                 norm_leaf = _normalize_config_key(str(k))
                 op = _infer_op(norm_leaf, spec)
                 val_conv: Any = v
-                if isinstance(v, str) and spec.dimension not in {"version", "boolean"}:
-                    parsed = _parse_literal(v)
-                    if parsed is not None:
-                        val_conv = parsed
+                note: Optional[str] = None
+                if isinstance(v, str):
+                    ph = parse_env_placeholder(v)
+                    if ph is not None:
+                        parsed_ph = _parse_literal(ph[1])
+                        val_conv = parsed_ph if parsed_ph is not None else ph[1]
+                        note = f"占位符 {ph[0]} 默认值"
+                    elif spec.dimension not in {"version", "boolean"}:
+                        parsed = _parse_literal(v)
+                        if parsed is not None:
+                            val_conv = parsed
 
                 qty = _build_quantity(
                     spec,
@@ -179,11 +200,22 @@ class TomlConfigExtractor(BaseExtractor):
                     continue
 
                 conds = _conditions_from_prefix(trail)
+                toml_span: Optional[tuple[int, int]] = None
+                if 1 <= lno <= len(line_index._lines):
+                    l_off = line_index.char_offset_from_line_byte_col(lno, 0)
+                    l_exact = line_index._lines[lno - 1].rstrip("\r\n")
+                    km = re.search(rf"['\"]?{re.escape(str(k))}['\"]?\s*=\s*[^#\r\n]+", l_exact)
+                    if km:
+                        s_end = km.end()
+                        while s_end > km.start() and l_exact[s_end - 1].isspace():
+                            s_end -= 1
+                        toml_span = (l_off + km.start(), l_off + s_end)
                 invariants.append(
                     AtomicInvariant(
                         concept_key=spec.key,
                         concept_label=spec.label,
                         conditions=conds,
+                        condition_expr=predicates_to_expr(conds),
                         quantity=qty,
                         source=ArtifactSource(
                             path=rel_path,
@@ -191,12 +223,14 @@ class TomlConfigExtractor(BaseExtractor):
                             line_start=lno,
                             line_end=lno,
                             symbol=f"toml.{full_key}",
-                            excerpt=raw_line.strip()[:240],
+                            excerpt=redact_secrets(raw_line.strip())[:240],
                             doc_version=doc_version,
                             effective_date=effective_date,
+                            span=toml_span,
                         ),
                         extraction_method="toml_config",
                         confidence=0.96,
+                        notes=note,
                     )
                 )
 
@@ -216,14 +250,16 @@ class PropertiesConfigExtractor(BaseExtractor):
         root_dir: Path,
         registry: ConceptRegistry,
     ) -> list[AtomicInvariant]:
-        raw_lines = path.read_text(encoding="utf-8-sig").splitlines()
+        raw_text_exact = path.read_bytes().decode("utf-8", errors="replace")
+        line_index = LineOffsetIndex(raw_text_exact)
+        raw_lines = raw_text_exact.removeprefix("\ufeff").splitlines()
         rel_path = rel_posix_path(path, root_dir)
 
         doc_version: Optional[str] = None
         effective_date: Optional[str] = None
         companion_tax_basis: Optional[str] = None
 
-        parsed_rows: list[tuple[int, str, str, str, str]] = []
+        parsed_rows: list[tuple[int, str, str, str, str, Optional[tuple[int, int]]]] = []
         for lno, raw_line in enumerate(raw_lines, start=1):
             stripped = raw_line.strip()
             if not stripped or stripped.startswith(("#", "!")):
@@ -234,7 +270,12 @@ class PropertiesConfigExtractor(BaseExtractor):
             key = m.group("key").strip()
             raw_val = m.group("val").strip()
             comment = (m.group("comment") or "").strip()
-            parsed_rows.append((lno, key, raw_val, comment, stripped))
+            prop_span: Optional[tuple[int, int]] = None
+            if 1 <= lno <= len(line_index._lines):
+                l_off = line_index.char_offset_from_line_byte_col(lno, 0)
+                bom_shift = 1 if (lno == 1 and raw_text_exact.startswith("\ufeff")) else 0
+                prop_span = (l_off + bom_shift + m.start("key"), l_off + bom_shift + m.end("val"))
+            parsed_rows.append((lno, key, raw_val, comment, stripped, prop_span))
 
             norm_leaf = _normalize_config_key(key.split(".")[-1])
             norm_full = _normalize_config_key(key.replace(".", "_"))
@@ -249,17 +290,28 @@ class PropertiesConfigExtractor(BaseExtractor):
                 companion_tax_basis = "tax_exclusive" if lit else "tax_inclusive"
 
         invariants: list[AtomicInvariant] = []
-        for lno, key, raw_val, comment, stripped in parsed_rows:
+        for lno, key, raw_val, comment, stripped, prop_span in parsed_rows:
+            if is_sensitive_key(key):
+                continue
             parts = [p for p in key.split(".") if p]
             leaf = parts[-1] if parts else key
+            if is_sensitive_key(leaf):
+                continue
             prefix = parts[:-1]
             spec = _match_config_spec(registry, key, leaf)
             if spec is None:
                 continue
 
-            lit = _parse_literal(raw_val)
+            val_src = raw_val
+            note: Optional[str] = None
+            ph = parse_env_placeholder(val_src)
+            if ph is not None:
+                val_src = ph[1]
+                note = f"占位符 {ph[0]} 默认值"
+
+            lit = _parse_literal(val_src)
             if lit is None:
-                lit = raw_val.strip("'\"")
+                lit = val_src.strip("'\"")
 
             norm_leaf = _normalize_config_key(leaf)
             op = _infer_op(norm_leaf, spec)
@@ -268,7 +320,7 @@ class PropertiesConfigExtractor(BaseExtractor):
                 lit,
                 operator=op,
                 ident=norm_leaf,
-                comment=comment,
+                comment=redact_secrets(comment),
                 companion_tax_basis=companion_tax_basis,
             )
             if qty is None:
@@ -280,6 +332,7 @@ class PropertiesConfigExtractor(BaseExtractor):
                     concept_key=spec.key,
                     concept_label=spec.label,
                     conditions=conds,
+                    condition_expr=predicates_to_expr(conds),
                     quantity=qty,
                     source=ArtifactSource(
                         path=rel_path,
@@ -287,12 +340,14 @@ class PropertiesConfigExtractor(BaseExtractor):
                         line_start=lno,
                         line_end=lno,
                         symbol=f"prop.{key}",
-                        excerpt=stripped[:240],
+                        excerpt=redact_secrets(stripped)[:240],
                         doc_version=doc_version,
                         effective_date=effective_date,
+                        span=prop_span,
                     ),
                     extraction_method="properties_config",
                     confidence=0.96,
+                    notes=note,
                 )
             )
 

@@ -39,7 +39,7 @@
 
     <text x="78" y="34" font-family="'Segoe UI', -apple-system, BlinkMacSystemFont, sans-serif" font-size="40" font-weight="750" letter-spacing="-0.03em" fill="#f8fafc">DriftRadar</text>
     <rect x="284" y="9" width="64" height="24" rx="12" fill="#172554" stroke="#3b82f6"/>
-    <text x="316" y="25" text-anchor="middle" font-family="'Cascadia Code', Consolas, monospace" font-size="12.5" font-weight="650" fill="#93c5fd">v2.3.0</text>
+    <text x="316" y="25" text-anchor="middle" font-family="'Cascadia Code', Consolas, monospace" font-size="12.5" font-weight="650" fill="#93c5fd">v3.0.0</text>
     <text x="78" y="59" font-family="'Segoe UI', -apple-system, BlinkMacSystemFont, sans-serif" font-size="16" font-weight="500" fill="#94a3b8">Cross-Medium Business Invariant &amp; Contradiction Compiler</text>
   </g>
 
@@ -52,14 +52,14 @@
     <rect x="0" y="0" width="122" height="28" rx="6" fill="#1e293b" stroke="#334155"/>
     <text x="61" y="18" text-anchor="middle" fill="#e2e8f0">13 Media · AST</text>
 
-    <rect x="132" y="0" width="114" height="28" rx="6" fill="#172554" stroke="#2563eb"/>
-    <text x="189" y="18" text-anchor="middle" fill="#93c5fd">Z3 SMT Prover</text>
+    <rect x="132" y="0" width="118" height="28" rx="6" fill="#172554" stroke="#2563eb"/>
+    <text x="191" y="18" text-anchor="middle" fill="#93c5fd">Z3 SMT 2.0</text>
 
-    <rect x="256" y="0" width="122" height="28" rx="6" fill="#450a0a" stroke="#991b1b"/>
-    <text x="317" y="18" text-anchor="middle" fill="#fca5a5">UNSAT Deadlocks</text>
+    <rect x="260" y="0" width="128" height="28" rx="6" fill="#052e16" stroke="#166534"/>
+    <text x="324" y="18" text-anchor="middle" fill="#86efac">2PC Atomic Patch</text>
 
-    <rect x="388" y="0" width="114" height="28" rx="6" fill="#052e16" stroke="#166534"/>
-    <text x="445" y="18" text-anchor="middle" fill="#86efac">git-apply Diff</text>
+    <rect x="398" y="0" width="126" height="28" rx="6" fill="#450a0a" stroke="#991b1b"/>
+    <text x="461" y="18" text-anchor="middle" fill="#fca5a5">Zero-Trust MCP</text>
   </g>
 
   <!-- Right Architectural Mini-Diagram -->

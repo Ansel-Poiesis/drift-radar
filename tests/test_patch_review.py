@@ -74,19 +74,43 @@ class TestPatchReview(unittest.TestCase):
         self.assertEqual(self.assert_manual(report).edits_skipped, 1)
 
     def test_two_concepts_on_one_line_are_manual_in_both_previews(self):
+        # With Gen-3 AST non-overlapping spans, same-line multi-concept code patches cleanly in reverse offset order
         report = self.scan(
             "def check(refund_days, amount_cny):\n"
             "    return refund_days <= 14 and amount_cny <= 5000\n",
             "客户在 7 天内可申请全额退款。\n" + self.amount,
         )
         self.assertEqual(len(report.findings), 2)
-        for finding in report.findings:
+        res = apply_report_patches(report, dry_run=False)
+        self.assertEqual(res.edits_applied, 2)
+        self.assertIn("refund_days <= 7 and amount_cny <= 2000", self.code.read_text(encoding="utf-8"))
+        self.assertEqual(DriftCompiler().scan(self.root).findings, [])
+
+        # Without span info (line-based fallback), two distinct line rewrites on the same line MUST stay manual
+        self.code.write_text(
+            "def check(refund_days, amount_cny):\n"
+            "    return refund_days <= 14 and amount_cny <= 5000\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        raw_report = DriftCompiler(attach_patches=False).scan(self.root)
+        for inv in raw_report.invariants:
+            inv.source.span = None
+        for f in raw_report.findings:
+            f.left.source.span = None
+            f.right.source.span = None
+            for ps in f.patch_suggestions:
+                ps.span = None
+        from drift_radar.patcher import enrich_findings_with_patches
+
+        enrich_findings_with_patches(raw_report.findings, self.root, raw_report.invariants)
+        for finding in raw_report.findings:
             ps = finding.patch_suggestions[0]
             self.assertFalse(ps.auto_applicable)
             self.assertIn("同一行", ps.proposed_action)
             self.assertIsNone(ps.unified_diff)
             self.assertIsNone(finding.unified_diff)
-        self.assert_manual(report)
+        self.assert_manual(raw_report)
 
     def test_identical_suggestions_are_applied_once(self):
         report = self.scan()
@@ -113,9 +137,24 @@ class TestPatchReview(unittest.TestCase):
         self.assert_manual(self.scan())
 
     def test_ambiguous_literal_and_currency_mismatch(self):
-        for source in (self.target.rstrip() + " # 测试金额 5000", self.target.replace("CNY", "USD")):
-            with self.subTest(source=source):
-                self.assert_manual(self.scan(source))
+        # Currency mismatch must always stay manual
+        self.assert_manual(self.scan(self.target.replace("CNY", "USD")))
+        # AST span cleanly distinguishes code literal from trailing comment duplicate number
+        report_comment = self.scan(self.target.rstrip() + " # 测试金额 5000")
+        res = apply_report_patches(report_comment, dry_run=False)
+        self.assertEqual(res.edits_applied, 1)
+        self.assertEqual(self.code.read_text(encoding="utf-8"), "AUTO_APPROVE_REFUND_LIMIT_CNY = 2000 # 测试金额 5000")
+        # Non-span ambiguous duplicate literal on same line must still stay manual
+        (self.root / "billing.py").unlink()
+        (self.root / "agent.yaml").write_text(
+            "system_prompt: |\n  单笔自动审批退款上限不超过 5000 元（旧上限 5000）。\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        self.policy.write_text(self.meta + self.amount, encoding="utf-8", newline="\n")
+        rep_ambig = DriftCompiler().scan(self.root)
+        self.assertTrue(rep_ambig.findings)
+        self.assert_manual(rep_ambig)
 
     def test_target_currency_scale_matches_original(self):
         path = self.root / "pricing.csv"

@@ -1,4 +1,12 @@
-"""Agent System Prompt & Tool Schema extractor for YAML and JSON definitions."""
+"""Agent System Prompt & Tool Schema / App Config extractor for YAML and JSON definitions.
+
+v3.0 upgrades:
+  - YAML `<<: *base` anchor merge & child-override semantics (eliminates same-file FP).
+  - Shell/Spring `${VAR:-default}` & `${VAR:default}` placeholder default extraction.
+  - Exact JSON line/span mapping via `parse_json_with_spans` (replacing first-match `_locate_line`).
+  - P0-2 secret key skipping and excerpt redaction (`is_sensitive_key`, `redact_secrets`).
+  - Support for `throughput`, `data_size`, `bps`/`‰`, dual-bound schema intervals, and `condition_expr`.
+"""
 
 from __future__ import annotations
 
@@ -10,19 +18,35 @@ from typing import Any, Optional
 import yaml
 
 from drift_radar.concepts import ConceptRegistry, ConceptSpec
-from drift_radar.conditions import deduplicate_conditions, extract_text_conditions
-from drift_radar.extractors.base import BaseExtractor, rel_posix_path
+from drift_radar.conditions import (
+    deduplicate_conditions,
+    extract_text_conditions,
+    predicates_to_expr,
+)
+from drift_radar.extractors.base import BaseExtractor, JsonSpanNode, parse_json_with_spans, rel_posix_path
 from drift_radar.extractors.ts_js import _camel_to_snake, _parse_literal
-from drift_radar.models import ArtifactSource, AtomicInvariant, ConditionPredicate, MediumType, NormalizedQuantity, Operator
+from drift_radar.models import (
+    ArtifactSource,
+    AtomicInvariant,
+    ConditionPredicate,
+    MediumType,
+    NormalizedQuantity,
+    Operator,
+)
 from drift_radar.normalizer import (
     extract_quantity_from_clause,
     infer_unit_from_identifier,
+    make_interval_quantity,
     normalize_boolean,
     normalize_currency,
+    normalize_data_size,
     normalize_duration,
     normalize_rate,
+    normalize_throughput,
     normalize_version,
 )
+from drift_radar.redaction import is_sensitive_key, redact_secrets
+from drift_radar.symbol_table import parse_env_placeholder
 
 SCHEMA_BOUND_OPS: dict[str, Operator] = {
     "maximum": Operator.LTE,
@@ -65,6 +89,8 @@ PROMPT_FILENAME_HINTS = (
     "guardrail",
 )
 
+_ANCHOR_TEMPLATE_NAMES = {"defaults", "default", "base", "common", "template", "templates"}
+
 
 def _infer_yaml_json_medium(path: Path, raw_text: str) -> MediumType:
     """Distinguish Agent Prompts (`PROMPT`) from Spring/Helm/K8s app configs (`CODE`)."""
@@ -86,6 +112,60 @@ def _prefix_conditions(path_parts: list[str]) -> list[ConditionPredicate]:
         return []
     joined = " ".join(p.replace("_", " ").replace("-", " ") for p in path_parts)
     return deduplicate_conditions(extract_text_conditions(joined))
+
+
+def _collect_merged_anchor_ids(node: yaml.Node, out: set[int], visited: set[int]) -> None:
+    if id(node) in visited:
+        return
+    visited.add(id(node))
+    if isinstance(node, yaml.MappingNode):
+        for k_node, v_node in node.value:
+            if isinstance(k_node, yaml.ScalarNode) and str(k_node.value) == "<<":
+                if isinstance(v_node, yaml.MappingNode):
+                    out.add(id(v_node))
+                elif isinstance(v_node, yaml.SequenceNode):
+                    for item in v_node.value:
+                        if isinstance(item, yaml.MappingNode):
+                            out.add(id(item))
+            _collect_merged_anchor_ids(v_node, out, visited)
+    elif isinstance(node, yaml.SequenceNode):
+        for item in node.value:
+            _collect_merged_anchor_ids(item, out, visited)
+
+
+def _flatten_yaml_mapping(
+    node: yaml.MappingNode,
+    seen_ids: frozenset[int] = frozenset(),
+) -> list[tuple[str, yaml.ScalarNode, yaml.Node]]:
+    """Expand YAML `<<: *base` merge keys while strictly letting child keys override inherited keys."""
+    if id(node) in seen_ids:
+        return []
+    next_seen = seen_ids | {id(node)}
+    own_pairs: list[tuple[str, yaml.ScalarNode, yaml.Node]] = []
+    merge_targets: list[yaml.MappingNode] = []
+
+    for k_node, v_node in node.value:
+        if not isinstance(k_node, yaml.ScalarNode):
+            continue
+        k_str = str(k_node.value)
+        if k_str == "<<":
+            if isinstance(v_node, yaml.MappingNode):
+                merge_targets.append(v_node)
+            elif isinstance(v_node, yaml.SequenceNode):
+                for item in v_node.value:
+                    if isinstance(item, yaml.MappingNode):
+                        merge_targets.append(item)
+        else:
+            own_pairs.append((k_str, k_node, v_node))
+
+    claimed_keys: set[str] = {k for k, _, _ in own_pairs}
+    result = list(own_pairs)
+    for target in merge_targets:
+        for mk, mkn, mvn in _flatten_yaml_mapping(target, next_seen):
+            if mk not in claimed_keys:
+                claimed_keys.add(mk)
+                result.append((mk, mkn, mvn))
+    return result
 
 
 class PromptRulesExtractor(BaseExtractor):
@@ -124,14 +204,18 @@ class PromptRulesExtractor(BaseExtractor):
         if root_node is None:
             return []
 
+        merged_anchor_ids: set[int] = set()
+        _collect_merged_anchor_ids(root_node, merged_anchor_ids, set())
+
         doc_version: Optional[str] = None
         effective_date: Optional[str] = None
         invariants: list[AtomicInvariant] = []
 
-        # Extract top-level metadata first
         if isinstance(root_node, yaml.MappingNode):
             for k_node, v_node in root_node.value:
                 k = str(k_node.value).strip()
+                if is_sensitive_key(k):
+                    continue
                 if isinstance(v_node, yaml.ScalarNode):
                     val = str(v_node.value).strip()
                     if k.lower() in {"policy_version", "rules_version"}:
@@ -141,7 +225,7 @@ class PromptRulesExtractor(BaseExtractor):
 
         def _excerpt(line_no: int) -> str:
             if 1 <= line_no <= len(raw_lines):
-                return raw_lines[line_no - 1].strip()[:240]
+                return redact_secrets(raw_lines[line_no - 1].strip())[:240]
             return ""
 
         def _find_clause_line(clause: str, start_hint: int) -> int:
@@ -176,8 +260,19 @@ class PromptRulesExtractor(BaseExtractor):
                 unit = infer_unit_from_identifier(prop_name, context, "currency")
                 return normalize_currency(num, unit, operator=op, context_text=context, raw_value=f"{raw_val} ({prop_name})")
             if spec.dimension == "rate":
-                return normalize_rate(num, "", operator=op, context_text=context, raw_value=str(raw_val))
+                unit = infer_unit_from_identifier(prop_name, context, "rate")
+                return normalize_rate(num, unit, operator=op, context_text=context, raw_value=str(raw_val))
+            if spec.dimension == "throughput":
+                unit = infer_unit_from_identifier(prop_name, context, "throughput")
+                return normalize_throughput(num, unit, operator=op, context_text=context, raw_value=f"{raw_val} {unit}")
+            if spec.dimension == "data_size":
+                unit = infer_unit_from_identifier(prop_name, context, "data_size")
+                return normalize_data_size(num, unit, operator=op, context_text=context, raw_value=f"{raw_val} {unit}")
             if spec.dimension == "count":
+                low = prop_name.lower()
+                if any(low.endswith(s) for s in ("_qps", "_rps", "_rpm", "_rph", "_rpd")):
+                    unit = infer_unit_from_identifier(prop_name, context, "throughput")
+                    return normalize_throughput(num, unit, operator=op, context_text=context, raw_value=f"{raw_val} {unit}")
                 return NormalizedQuantity(
                     raw_value=f"{raw_val} ({prop_name})",
                     value=num,
@@ -206,6 +301,7 @@ class PromptRulesExtractor(BaseExtractor):
                                 concept_key=spec.key,
                                 concept_label=spec.label,
                                 conditions=list(clause_conds),
+                                condition_expr=predicates_to_expr(clause_conds),
                                 quantity=qty,
                                 source=ArtifactSource(
                                     path=rel_path,
@@ -213,7 +309,7 @@ class PromptRulesExtractor(BaseExtractor):
                                     line_start=line_no,
                                     line_end=line_no,
                                     symbol=symbol_path,
-                                    excerpt=stripped[:240],
+                                    excerpt=redact_secrets(stripped)[:240],
                                     doc_version=doc_version,
                                     effective_date=effective_date,
                                 ),
@@ -223,36 +319,80 @@ class PromptRulesExtractor(BaseExtractor):
                         )
                         break
 
-        def _walk(node: yaml.Node, path_parts: list[str]) -> None:
+        def _walk(node: yaml.Node, path_parts: list[str], active_ids: frozenset[int] = frozenset()) -> None:
+            if id(node) in active_ids:
+                return
+            next_active = active_ids | {id(node)}
             if isinstance(node, yaml.MappingNode):
-                kv_pairs = [(str(k.value), k, v) for k, v in node.value]
+                kv_pairs = _flatten_yaml_mapping(node)
                 kv_dict = {k: v for k, _, v in kv_pairs}
 
                 # Check if this mapping is a JSON-Schema property node with numeric bounds
                 prop_key = path_parts[-1] if path_parts else ""
-                desc_node = kv_dict.get("description")
-                desc_text = str(desc_node.value) if isinstance(desc_node, yaml.ScalarNode) else ""
+                if prop_key and not is_sensitive_key(prop_key):
+                    desc_node = kv_dict.get("description")
+                    desc_text = str(desc_node.value) if isinstance(desc_node, yaml.ScalarNode) else ""
+                    spec_prop = registry.match_yaml_key(prop_key) or (
+                        registry.match_text_clause(desc_text, exclude_version=True) if desc_text else None
+                    )
+                    if spec_prop is not None:
+                        bounds_found: list[tuple[str, Operator, Any, int]] = []
+                        for bound_key, bound_op in SCHEMA_BOUND_OPS.items():
+                            if bound_key in kv_dict and isinstance(kv_dict[bound_key], yaml.ScalarNode):
+                                b_node = kv_dict[bound_key]
+                                b_val = _parse_literal(str(b_node.value))
+                                if isinstance(b_val, (int, float)) and not isinstance(b_val, bool):
+                                    if bound_op in {Operator.GTE, Operator.GT} and b_val <= 0.0:
+                                        continue
+                                    bounds_found.append((bound_key, bound_op, b_val, b_node.start_mark.line + 1))
 
-                for bound_key, bound_op in SCHEMA_BOUND_OPS.items():
-                    if bound_key in kv_dict and isinstance(kv_dict[bound_key], yaml.ScalarNode):
-                        b_node = kv_dict[bound_key]
-                        spec = registry.match_yaml_key(prop_key) or (
-                            registry.match_text_clause(desc_text, exclude_version=True) if desc_text else None
-                        )
-                        if spec is not None:
-                            line_no = b_node.start_mark.line + 1
+                        lowers = [b for b in bounds_found if b[1] in {Operator.GTE, Operator.GT}]
+                        uppers = [b for b in bounds_found if b[1] in {Operator.LTE, Operator.LT}]
+                        if len(lowers) == 1 and len(uppers) == 1:
+                            q_lo = _build_schema_quantity(spec_prop, prop_key, lowers[0][2], lowers[0][1], f"{prop_key} {desc_text}")
+                            q_hi = _build_schema_quantity(spec_prop, prop_key, uppers[0][2], uppers[0][1], f"{prop_key} {desc_text}")
+                            if q_lo and q_hi:
+                                iv_q = make_interval_quantity(
+                                    q_lo,
+                                    q_hi,
+                                    lower_inclusive=(lowers[0][1] == Operator.GTE),
+                                    upper_inclusive=(uppers[0][1] == Operator.LTE),
+                                )
+                                if iv_q:
+                                    lno = min(lowers[0][3], uppers[0][3])
+                                    invariants.append(
+                                        AtomicInvariant(
+                                            concept_key=spec_prop.key,
+                                            concept_label=spec_prop.label,
+                                            quantity=iv_q,
+                                            source=ArtifactSource(
+                                                path=rel_path,
+                                                medium=MediumType.PROMPT,
+                                                line_start=lno,
+                                                line_end=max(lowers[0][3], uppers[0][3]),
+                                                symbol=".".join(path_parts + [f"{lowers[0][0]}..{uppers[0][0]}"]),
+                                                excerpt=redact_secrets(f"{prop_key}: [{lowers[0][2]}, {uppers[0][2]}] ({desc_text})").strip()[:240],
+                                                doc_version=doc_version,
+                                                effective_date=effective_date,
+                                            ),
+                                            extraction_method="yaml_tool_schema",
+                                        )
+                                    )
+                                    bounds_found = []
+
+                        for bound_key, bound_op, b_val, line_no in bounds_found:
                             qty = _build_schema_quantity(
-                                spec,
+                                spec_prop,
                                 prop_key,
-                                b_node.value,
+                                b_val,
                                 bound_op,
                                 f"{prop_key} {desc_text}",
                             )
                             if qty:
                                 invariants.append(
                                     AtomicInvariant(
-                                        concept_key=spec.key,
-                                        concept_label=spec.label,
+                                        concept_key=spec_prop.key,
+                                        concept_label=spec_prop.label,
                                         quantity=qty,
                                         source=ArtifactSource(
                                             path=rel_path,
@@ -260,7 +400,7 @@ class PromptRulesExtractor(BaseExtractor):
                                             line_start=line_no,
                                             line_end=line_no,
                                             symbol=".".join(path_parts + [bound_key]),
-                                            excerpt=f"{prop_key}.{bound_key}: {b_node.value} ({desc_text})".strip(),
+                                            excerpt=redact_secrets(f"{prop_key}.{bound_key}: {b_val} ({desc_text})").strip()[:240],
                                             doc_version=doc_version,
                                             effective_date=effective_date,
                                         ),
@@ -269,6 +409,17 @@ class PromptRulesExtractor(BaseExtractor):
                                 )
 
                 for key, k_node, v_node in kv_pairs:
+                    if is_sensitive_key(key):
+                        continue
+                    # Skip top-level template anchor blocks (`defaults: &base`, `.base: &base`) that are merged elsewhere
+                    if (
+                        not path_parts
+                        and isinstance(v_node, yaml.MappingNode)
+                        and id(v_node) in merged_anchor_ids
+                        and (key.lower() in _ANCHOR_TEMPLATE_NAMES or key.startswith(("_", ".")))
+                    ):
+                        continue
+
                     child_path = path_parts + [key]
                     symbol = ".".join(child_path)
 
@@ -282,12 +433,20 @@ class PromptRulesExtractor(BaseExtractor):
                             _camel_to_snake(key.replace("-", "_"))
                         )
                         if spec is not None:
-                            val_py = yaml.safe_load(v_node.value)
-                            # Support K8s ConfigMap stringified scalars (e.g. MAX_REFUND_WINDOW_DAYS: "14")
-                            if isinstance(val_py, str) and spec.dimension not in {"version", "boolean"}:
-                                parsed_lit = _parse_literal(val_py)
-                                if parsed_lit is not None:
-                                    val_py = parsed_lit
+                            raw_s = str(v_node.value).strip()
+                            note: Optional[str] = None
+                            ph = parse_env_placeholder(raw_s)
+                            if ph is not None:
+                                val_py: Any = _parse_literal(ph[1])
+                                if val_py is None:
+                                    val_py = ph[1]
+                                note = f"占位符 {ph[0]} 默认值"
+                            else:
+                                val_py = yaml.safe_load(v_node.value)
+                                if isinstance(val_py, str) and spec.dimension not in {"version", "boolean"}:
+                                    parsed_lit = _parse_literal(val_py)
+                                    if parsed_lit is not None:
+                                        val_py = parsed_lit
                             qty = _build_schema_quantity(
                                 spec,
                                 key,
@@ -296,11 +455,13 @@ class PromptRulesExtractor(BaseExtractor):
                                 _excerpt(line_no),
                             )
                             if qty:
+                                p_conds = _prefix_conditions(path_parts)
                                 invariants.append(
                                     AtomicInvariant(
                                         concept_key=spec.key,
                                         concept_label=spec.label,
-                                        conditions=_prefix_conditions(path_parts),
+                                        conditions=p_conds,
+                                        condition_expr=predicates_to_expr(p_conds),
                                         quantity=qty,
                                         source=ArtifactSource(
                                             path=rel_path,
@@ -311,8 +472,10 @@ class PromptRulesExtractor(BaseExtractor):
                                             excerpt=_excerpt(line_no),
                                             doc_version=doc_version,
                                             effective_date=effective_date,
+                                            span=(v_node.start_mark.index, v_node.end_mark.index),
                                         ),
                                         extraction_method="yaml_config" if file_medium == MediumType.CODE else "yaml_scalar",
+                                        notes=note,
                                     )
                                 )
                     elif isinstance(v_node, yaml.SequenceNode):
@@ -325,7 +488,7 @@ class PromptRulesExtractor(BaseExtractor):
                                         f"{symbol}[{idx}]",
                                     )
                                 else:
-                                    _walk(item, child_path + [str(idx)])
+                                    _walk(item, child_path + [str(idx)], next_active)
                         else:
                             for idx, item in enumerate(v_node.value):
                                 item_label = str(idx)
@@ -334,12 +497,12 @@ class PromptRulesExtractor(BaseExtractor):
                                         if str(ik.value) == "name" and isinstance(iv, yaml.ScalarNode):
                                             item_label = str(iv.value)
                                             break
-                                _walk(item, child_path + [item_label])
+                                _walk(item, child_path + [item_label], next_active)
                     else:
-                        _walk(v_node, child_path)
+                        _walk(v_node, child_path, next_active)
             elif isinstance(node, yaml.SequenceNode):
                 for idx, item in enumerate(node.value):
-                    _walk(item, path_parts + [str(idx)])
+                    _walk(item, path_parts + [str(idx)], next_active)
 
         _walk(root_node, [])
         return invariants
@@ -352,11 +515,108 @@ class PromptRulesExtractor(BaseExtractor):
         registry: ConceptRegistry,
         file_medium: MediumType = MediumType.PROMPT,
     ) -> list[AtomicInvariant]:
+        # Fast C-speed json.loads first; only build full per-node span tree on normal-sized files (<= 256 KB)
         try:
             data = json.loads(raw_text)
         except json.JSONDecodeError:
             return []
+        if not isinstance(data, (dict, list)):
+            return []
 
+        if len(raw_text) > 256_000:
+            # Large JSON data/telemetry snapshots: walk C-parsed dict directly without allocating span nodes
+            doc_version: Optional[str] = None
+            effective_date: Optional[str] = None
+            if isinstance(data, dict):
+                if isinstance(data.get("policy_version"), str):
+                    doc_version = data["policy_version"].strip()
+                if isinstance(data.get("effective_date"), str):
+                    effective_date = data["effective_date"].strip()
+            invariants_big: list[AtomicInvariant] = []
+
+            def _locate_big(needle: str) -> int:
+                for idx, line in enumerate(raw_lines, start=1):
+                    if needle in line:
+                        return idx
+                return 1
+
+            def _walk_big(obj: Any, path_parts: list[str]) -> None:
+                if isinstance(obj, dict):
+                    for k, v in obj.items():
+                        if is_sensitive_key(str(k)):
+                            continue
+                        if isinstance(v, str) and str(k).lower() in TEXT_RULE_KEYS:
+                            for clause in [c.strip() for c in re.split(r"[\n；;]", v) if c.strip()]:
+                                spec = registry.match_text_clause(clause, exclude_version=True)
+                                if not spec:
+                                    continue
+                                qty = extract_quantity_from_clause(clause, spec.dimension, spec.default_operator)
+                                if qty:
+                                    c_conds = extract_text_conditions(clause)
+                                    lno = _locate_big(clause[:20])
+                                    invariants_big.append(
+                                        AtomicInvariant(
+                                            concept_key=spec.key,
+                                            concept_label=spec.label,
+                                            conditions=c_conds,
+                                            condition_expr=predicates_to_expr(c_conds),
+                                            quantity=qty,
+                                            source=ArtifactSource(
+                                                path=rel_path,
+                                                medium=MediumType.PROMPT,
+                                                line_start=lno,
+                                                line_end=lno,
+                                                symbol=".".join(path_parts + [str(k)]),
+                                                excerpt=redact_secrets(clause)[:240],
+                                                doc_version=doc_version,
+                                                effective_date=effective_date,
+                                            ),
+                                            extraction_method="json_prompt_text",
+                                        )
+                                    )
+                        elif not isinstance(v, (dict, list)):
+                            spec = registry.match_yaml_key(str(k)) or registry.match_code_identifier(
+                                _camel_to_snake(str(k).replace("-", "_"))
+                            )
+                            if spec:
+                                qty = _normalize_json_scalar(spec, str(k), v, spec.default_operator, f"{k}: {v}")
+                                if qty:
+                                    lno = _locate_big(f'"{k}"')
+                                    p_conds = _prefix_conditions(path_parts)
+                                    invariants_big.append(
+                                        AtomicInvariant(
+                                            concept_key=spec.key,
+                                            concept_label=spec.label,
+                                            conditions=p_conds,
+                                            condition_expr=predicates_to_expr(p_conds),
+                                            quantity=qty,
+                                            source=ArtifactSource(
+                                                path=rel_path,
+                                                medium=file_medium,
+                                                line_start=lno,
+                                                line_end=lno,
+                                                symbol=".".join(path_parts + [str(k)]),
+                                                excerpt=redact_secrets(f"{k}: {v}")[:240],
+                                                doc_version=doc_version,
+                                                effective_date=effective_date,
+                                            ),
+                                            extraction_method="json_config" if file_medium == MediumType.CODE else "json_scalar",
+                                        )
+                                    )
+                        elif isinstance(v, dict):
+                            _walk_big(v, path_parts + [str(k)])
+                        elif isinstance(v, list) and len(v) <= 50:
+                            for idx_i, item in enumerate(v):
+                                _walk_big(item, path_parts + [str(k), str(idx_i)])
+
+            _walk_big(data, [])
+            return invariants_big
+
+        root_node = parse_json_with_spans(raw_text)
+        if root_node is None:
+            return []
+
+        data = root_node.value
         doc_version: Optional[str] = None
         effective_date: Optional[str] = None
         if isinstance(data, dict):
@@ -365,47 +625,47 @@ class PromptRulesExtractor(BaseExtractor):
             if isinstance(data.get("effective_date"), str):
                 effective_date = data["effective_date"].strip()
 
-        def _locate_line(needle: str) -> int:
-            for idx, line in enumerate(raw_lines, start=1):
-                if needle in line:
-                    return idx
-            return 1
-
         invariants: list[AtomicInvariant] = []
 
-        def _walk_obj(obj: Any, path_parts: list[str]) -> None:
-            if isinstance(obj, dict):
+        def _walk_node(jnode: JsonSpanNode, path_parts: list[str]) -> None:
+            if isinstance(jnode.value, dict) and isinstance(jnode.items, list):
+                omap = {k: (kn, vn) for k, kn, vn in jnode.items}
                 prop_key = path_parts[-1] if path_parts else ""
-                desc = str(obj.get("description", ""))
-                for bound_key, bound_op in SCHEMA_BOUND_OPS.items():
-                    if bound_key in obj and isinstance(obj[bound_key], (int, float)):
-                        spec = registry.match_yaml_key(prop_key) or (
-                            registry.match_text_clause(desc, exclude_version=True) if desc else None
-                        )
-                        if spec:
-                            val = obj[bound_key]
-                            line_no = _locate_line(f'"{bound_key}"')
-                            qty = _normalize_json_scalar(spec, prop_key, val, bound_op, f"{prop_key} {desc}")
-                            if qty:
-                                invariants.append(
-                                    AtomicInvariant(
-                                        concept_key=spec.key,
-                                        concept_label=spec.label,
-                                        quantity=qty,
-                                        source=ArtifactSource(
-                                            path=rel_path,
-                                            medium=MediumType.PROMPT,
-                                            line_start=line_no,
-                                            line_end=line_no,
-                                            symbol=".".join(path_parts + [bound_key]),
-                                            excerpt=f"{prop_key}.{bound_key}: {val}",
-                                            doc_version=doc_version,
-                                            effective_date=effective_date,
-                                        ),
-                                        extraction_method="json_tool_schema",
+                desc = str(jnode.value.get("description", ""))
+                if prop_key and not is_sensitive_key(prop_key):
+                    for bound_key, bound_op in SCHEMA_BOUND_OPS.items():
+                        if bound_key in omap and isinstance(omap[bound_key][1].value, (int, float)) and not isinstance(omap[bound_key][1].value, bool):
+                            spec = registry.match_yaml_key(prop_key) or (
+                                registry.match_text_clause(desc, exclude_version=True) if desc else None
+                            )
+                            if spec:
+                                vn = omap[bound_key][1]
+                                val = vn.value
+                                qty = _normalize_json_scalar(spec, prop_key, val, bound_op, f"{prop_key} {desc}")
+                                if qty:
+                                    invariants.append(
+                                        AtomicInvariant(
+                                            concept_key=spec.key,
+                                            concept_label=spec.label,
+                                            quantity=qty,
+                                            source=ArtifactSource(
+                                                path=rel_path,
+                                                medium=MediumType.PROMPT,
+                                                line_start=vn.line_start,
+                                                line_end=vn.line_end,
+                                                symbol=".".join(path_parts + [bound_key]),
+                                                excerpt=redact_secrets(f"{prop_key}.{bound_key}: {val}")[:240],
+                                                doc_version=doc_version,
+                                                effective_date=effective_date,
+                                                span=vn.span,
+                                            ),
+                                            extraction_method="json_tool_schema",
+                                        )
                                     )
-                                )
-                for k, v in obj.items():
+                for k, kn, vn in jnode.items:
+                    if is_sensitive_key(k):
+                        continue
+                    v = vn.value
                     if isinstance(v, str) and k.lower() in TEXT_RULE_KEYS:
                         for clause in [c.strip() for c in re.split(r"[\n；;]", v) if c.strip()]:
                             spec = registry.match_text_clause(clause, exclude_version=True)
@@ -413,22 +673,24 @@ class PromptRulesExtractor(BaseExtractor):
                                 continue
                             qty = extract_quantity_from_clause(clause, spec.dimension, spec.default_operator)
                             if qty:
-                                line_no = _locate_line(clause[:20])
+                                c_conds = extract_text_conditions(clause)
                                 invariants.append(
                                     AtomicInvariant(
                                         concept_key=spec.key,
                                         concept_label=spec.label,
-                                        conditions=extract_text_conditions(clause),
+                                        conditions=c_conds,
+                                        condition_expr=predicates_to_expr(c_conds),
                                         quantity=qty,
                                         source=ArtifactSource(
                                             path=rel_path,
                                             medium=MediumType.PROMPT,
-                                            line_start=line_no,
-                                            line_end=line_no,
+                                            line_start=vn.line_start,
+                                            line_end=vn.line_end,
                                             symbol=".".join(path_parts + [k]),
-                                            excerpt=clause[:240],
+                                            excerpt=redact_secrets(clause)[:240],
                                             doc_version=doc_version,
                                             effective_date=effective_date,
+                                            span=vn.span,
                                         ),
                                         extraction_method="json_prompt_text",
                                     )
@@ -439,39 +701,49 @@ class PromptRulesExtractor(BaseExtractor):
                         )
                         if spec:
                             val_use = v
-                            if isinstance(v, str) and spec.dimension not in {"version", "boolean"}:
-                                parsed_lit = _parse_literal(v)
-                                if parsed_lit is not None:
-                                    val_use = parsed_lit
+                            note: Optional[str] = None
+                            if isinstance(v, str):
+                                ph = parse_env_placeholder(v)
+                                if ph is not None:
+                                    parsed_ph = _parse_literal(ph[1])
+                                    val_use = parsed_ph if parsed_ph is not None else ph[1]
+                                    note = f"占位符 {ph[0]} 默认值"
+                                elif spec.dimension not in {"version", "boolean"}:
+                                    parsed_lit = _parse_literal(v)
+                                    if parsed_lit is not None:
+                                        val_use = parsed_lit
                             qty = _normalize_json_scalar(spec, k, val_use, spec.default_operator, f"{k}: {v}")
                             if qty:
-                                line_no = _locate_line(f'"{k}"')
+                                p_conds = _prefix_conditions(path_parts)
                                 invariants.append(
                                     AtomicInvariant(
                                         concept_key=spec.key,
                                         concept_label=spec.label,
-                                        conditions=_prefix_conditions(path_parts),
+                                        conditions=p_conds,
+                                        condition_expr=predicates_to_expr(p_conds),
                                         quantity=qty,
                                         source=ArtifactSource(
                                             path=rel_path,
                                             medium=file_medium,
-                                            line_start=line_no,
-                                            line_end=line_no,
+                                            line_start=vn.line_start,
+                                            line_end=vn.line_end,
                                             symbol=".".join(path_parts + [k]),
-                                            excerpt=f"{k}: {v}",
+                                            excerpt=redact_secrets(f"{k}: {v}")[:240],
                                             doc_version=doc_version,
                                             effective_date=effective_date,
+                                            span=vn.span,
                                         ),
                                         extraction_method="json_config" if file_medium == MediumType.CODE else "json_scalar",
+                                        notes=note,
                                     )
                                 )
                     else:
-                        _walk_obj(v, path_parts + [k])
-            elif isinstance(obj, list):
-                for idx, item in enumerate(obj):
-                    _walk_obj(item, path_parts + [str(idx)])
+                        _walk_node(vn, path_parts + [k])
+            elif isinstance(jnode.value, list) and isinstance(jnode.items, list):
+                for idx, item in enumerate(jnode.items):
+                    _walk_node(item, path_parts + [str(idx)])
 
-        _walk_obj(data, [])
+        _walk_node(root_node, [])
         return invariants
 
 
@@ -495,8 +767,19 @@ def _normalize_json_scalar(
         unit = infer_unit_from_identifier(key, context, "currency")
         return normalize_currency(val, unit, operator=op, context_text=context, raw_value=f"{val} ({key})")
     if spec.dimension == "rate":
-        return normalize_rate(val, "", operator=op, context_text=context, raw_value=str(val))
+        unit = infer_unit_from_identifier(key, context, "rate")
+        return normalize_rate(val, unit, operator=op, context_text=context, raw_value=str(val))
+    if spec.dimension == "throughput":
+        unit = infer_unit_from_identifier(key, context, "throughput")
+        return normalize_throughput(val, unit, operator=op, context_text=context, raw_value=f"{val} {unit}")
+    if spec.dimension == "data_size":
+        unit = infer_unit_from_identifier(key, context, "data_size")
+        return normalize_data_size(val, unit, operator=op, context_text=context, raw_value=f"{val} {unit}")
     if spec.dimension == "count":
+        low = key.lower()
+        if any(low.endswith(s) for s in ("_qps", "_rps", "_rpm", "_rph", "_rpd")):
+            unit = infer_unit_from_identifier(key, context, "throughput")
+            return normalize_throughput(val, unit, operator=op, context_text=context, raw_value=f"{val} {unit}")
         return NormalizedQuantity(
             raw_value=f"{val} ({key})",
             value=float(val),

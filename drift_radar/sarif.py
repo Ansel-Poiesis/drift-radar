@@ -1,4 +1,4 @@
-"""OASIS SARIF 2.1.0 exporter for GitHub Code Scanning and enterprise CI integration."""
+"""OASIS SARIF 2.1.0 exporter with mandatory secret redaction for GitHub Code Scanning & enterprise CI (v3.0)."""
 
 from __future__ import annotations
 
@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any
 
 from drift_radar.models import ConflictType, ContradictionFinding, ScanReport, Severity
+from drift_radar.redaction import redact_secrets, redact_structure
 
 SARIF_SCHEMA = "https://json.schemastore.org/sarif-2.1.0.json"
 
@@ -80,7 +81,7 @@ def _finding_to_sarif_result(finding: ContradictionFinding) -> dict[str, Any]:
     return {
         "ruleId": rule_def["id"],
         "level": _severity_to_sarif_level(finding.severity),
-        "message": {"text": " | ".join(msg_parts)},
+        "message": {"text": redact_secrets(" | ".join(msg_parts))},
         "locations": [
             {
                 "physicalLocation": {
@@ -88,7 +89,7 @@ def _finding_to_sarif_result(finding: ContradictionFinding) -> dict[str, Any]:
                     "region": {
                         "startLine": primary.line_start,
                         "endLine": primary.line_end,
-                        "snippet": {"text": primary.excerpt},
+                        "snippet": {"text": redact_secrets(primary.excerpt)},
                     },
                 }
             }
@@ -97,34 +98,40 @@ def _finding_to_sarif_result(finding: ContradictionFinding) -> dict[str, Any]:
             {
                 "id": 1,
                 "message": {
-                    "text": f"对照基线 ({anchor.medium.value}): {finding.left.quantity.display_compact()}"
+                    "text": redact_secrets(
+                        f"对照基线 ({anchor.medium.value}): {finding.left.quantity.display_compact()}"
+                    )
                 },
                 "physicalLocation": {
                     "artifactLocation": {"uri": anchor.path},
                     "region": {
                         "startLine": anchor.line_start,
                         "endLine": anchor.line_end,
-                        "snippet": {"text": anchor.excerpt},
+                        "snippet": {"text": redact_secrets(anchor.excerpt)},
                     },
                 },
             }
         ],
-        "properties": {
-            "finding_id": finding.id,
-            "concept_key": finding.concept_key,
-            "severity": finding.severity.value,
-            "conflict_type": finding.conflict_type.value,
-            "witness_value": finding.witness_value,
-            "witness_context": finding.witness_context,
-            "smt_verified": finding.smt_verified,
-            "solver_backend": finding.solver_backend,
-            "disjoint": finding.interval_disjoint,
-        },
+        "properties": redact_structure(
+            {
+                "finding_id": finding.id,
+                "concept_key": finding.concept_key,
+                "severity": finding.severity.value,
+                "conflict_type": finding.conflict_type.value,
+                "witness_value": finding.witness_value,
+                "witness_context": finding.witness_context,
+                "smt_verified": finding.smt_verified,
+                "solver_backend": finding.solver_backend,
+                "disjoint": finding.interval_disjoint,
+                "refinement_relation": finding.refinement_relation,
+                "fingerprint": finding.fingerprint,
+            }
+        ),
     }
 
 
 def build_sarif_report(report: ScanReport) -> dict[str, Any]:
-    """Convert a ScanReport into an OASIS SARIF 2.1.0 dictionary."""
+    """Convert a ScanReport into a secret-redacted OASIS SARIF 2.1.0 dictionary."""
     return {
         "$schema": SARIF_SCHEMA,
         "version": "2.1.0",

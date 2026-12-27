@@ -1,12 +1,54 @@
-"""High-signal GitHub Pull Request Markdown comment renderer for DriftRadar CI."""
+"""High-signal, injection-safe, secret-redacted GitHub Pull Request Markdown comment renderer (v3.0)."""
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
-from typing import Optional
 
 from drift_radar.models import ScanReport
 from drift_radar.patcher import build_combined_unified_diff
+from drift_radar.redaction import redact_diff, redact_secrets
+
+_BACKTICK_RUN_RE = re.compile(r"`+")
+
+
+def _escape_md_cell(text: str) -> str:
+    """Escape Markdown table pipes, HTML angle brackets, backticks, and newlines after secret redaction."""
+    safe = redact_secrets(text or "")
+    safe = safe.replace("\r\n", " ").replace("\r", " ").replace("\n", " ")
+    safe = safe.replace("<", "&lt;").replace(">", "&gt;")
+    safe = safe.replace("|", "\\|")
+    safe = safe.replace("`", "\\`")
+    return safe
+
+
+def _md_inline_code(text: str) -> str:
+    """Wrap arbitrary text safely as a CommonMark/GFM inline code span inside a table cell.
+
+    Per CommonMark §6.1, backslash escapes are NOT processed inside inline code spans;
+    we instead compute the longest consecutive backtick run `k` inside `safe`, fence with
+    `k + 1` backticks, and pad with one leading/trailing space when `safe` starts or ends
+    with a backtick or space. Pipes are escaped with `\\|` for GFM table cell safety and
+    angle brackets are HTML-escaped for defense in depth.
+    """
+    safe = redact_secrets(text or "")
+    safe = safe.replace("\r\n", " ").replace("\r", " ").replace("\n", " ")
+    safe = safe.replace("<", "&lt;").replace(">", "&gt;")
+    safe = safe.replace("|", "\\|")
+    if not safe:
+        return "` `"
+    max_run = max((len(m.group(0)) for m in _BACKTICK_RUN_RE.finditer(safe)), default=0)
+    fence = "`" * (max_run + 1)
+    if safe.startswith(("`", " ")) or safe.endswith(("`", " ")):
+        return f"{fence} {safe} {fence}"
+    return f"{fence}{safe}{fence}"
+
+
+def _dynamic_code_fence(content: str, lang: str = "diff") -> list[str]:
+    """Choose a backtick fence strictly longer than any consecutive backtick run inside `content`."""
+    max_run = max((len(m.group(0)) for m in _BACKTICK_RUN_RE.finditer(content)), default=0)
+    fence = "`" * max(3, max_run + 1)
+    return [f"{fence}{lang}", content.rstrip("\n"), fence]
 
 
 def build_pr_comment_markdown(
@@ -15,7 +57,7 @@ def build_pr_comment_markdown(
     max_rows: int = 12,
     include_diff: bool = True,
 ) -> str:
-    """Render a compact, review-ready GitHub PR comment with SMT witnesses and collapsible patch."""
+    """Render a compact, injection-safe, secret-redacted GitHub PR comment with SMT witnesses and collapsible patch."""
     total = report.stats.get("findings_total", len(report.findings))
     crit = report.stats.get("critical", 0)
     high = report.stats.get("high", 0)
@@ -46,6 +88,14 @@ def build_pr_comment_markdown(
     ]
     if deadlocks:
         lines.append(f"- **Formal UNSAT Deadlocks**: `{deadlocks}` multi-rule unsatisfiable core(s) detected.")
+    if report.ratchet_summary:
+        rs = report.ratchet_summary
+        lines.append(
+            f"- **Drift Ratchet**: new=`{rs.get('new_count', 0)}`, "
+            f"upgraded=`{rs.get('upgraded_count', 0)}`, "
+            f"resolved=`{rs.get('resolved_count', 0)}`, "
+            f"passed=`{rs.get('ratchet_passed', True)}`"
+        )
 
     lines.extend(
         [
@@ -57,20 +107,26 @@ def build_pr_comment_markdown(
 
     for f in report.findings[:max_rows]:
         l_blame = (
-            f" · `@{f.left.source.last_author} {f.left.source.last_modified_date}`"
+            f" · {_md_inline_code(f'@{f.left.source.last_author} {f.left.source.last_modified_date}')}"
             if f.left.source.last_author and f.left.source.last_modified_date
             else ""
         )
         r_blame = (
-            f" · `@{f.right.source.last_author} {f.right.source.last_modified_date}`"
+            f" · {_md_inline_code(f'@{f.right.source.last_author} {f.right.source.last_modified_date}')}"
             if f.right.source.last_author and f.right.source.last_modified_date
             else ""
         )
-        left_cell = f"`{f.left.source.location_label}` ({f.left.quantity.display_compact()}){l_blame}"
-        right_cell = f"`{f.right.source.location_label}` ({f.right.quantity.display_compact()}){r_blame}"
-        witness_cell = (f.witness_summary or "—").replace("|", "\\|")
+        left_cell = (
+            f"{_md_inline_code(f.left.source.location_label)} "
+            f"({_escape_md_cell(f.left.quantity.display_compact())}){l_blame}"
+        )
+        right_cell = (
+            f"{_md_inline_code(f.right.source.location_label)} "
+            f"({_escape_md_cell(f.right.quantity.display_compact())}){r_blame}"
+        )
+        witness_cell = _escape_md_cell(f.witness_summary or "—")
         lines.append(
-            f"| `{f.id}` | **{f.severity.value.upper()}** | `{f.concept_key}` | "
+            f"| {_md_inline_code(f.id)} | **{f.severity.value.upper()}** | {_md_inline_code(f.concept_key)} | "
             f"{left_cell} | {right_cell} | {witness_cell} |"
         )
 
@@ -80,10 +136,10 @@ def build_pr_comment_markdown(
     if report.deadlocks:
         lines.extend(["", "### Z3 Formal Deadlocks (UNSAT Core)", ""])
         for dl in report.deadlocks:
-            lines.append(f"- {dl.get('summary', '')}")
+            lines.append(f"- {_escape_md_cell(str(dl.get('summary', '')))}")
 
     if include_diff:
-        diff_text = build_combined_unified_diff(report)
+        diff_text = redact_diff(build_combined_unified_diff(report))
         if diff_text.strip():
             lines.extend(
                 [
@@ -91,16 +147,14 @@ def build_pr_comment_markdown(
                     "<details>",
                     "<summary>Auto-generated alignment patch (<code>git apply</code> ready)</summary>",
                     "",
-                    "```diff",
-                    diff_text.rstrip("\n"),
-                    "```",
+                    *_dynamic_code_fence(diff_text, lang="diff"),
                     "",
                     "</details>",
                 ]
             )
 
     lines.append("")
-    return "\n".join(lines)
+    return redact_secrets("\n".join(lines))
 
 
 def write_pr_comment(report: ScanReport, out_path: Path, *, max_rows: int = 12) -> Path:

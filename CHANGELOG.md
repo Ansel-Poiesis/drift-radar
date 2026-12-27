@@ -2,6 +2,31 @@
 
 All notable changes to **DriftRadar** are documented in this file.
 
+## [3.0.0] — 2026-12-27
+
+### Semantic Compiler Extractors 2.0
+- **Polyglot Constant Folding & Cross-File Propagation**: Evaluates arithmetic expressions (`60 * 60 * 24`, `1024 * 1024`, Go `time.Second`, Java `Duration.ofMinutes(30)`) across Python, TypeScript/JS, Go, and Java; merges Pydantic `Field(ge=..., le=...)` and Zod `.min()/.max()` bilateral intervals; dereferences local OpenAPI `$ref` schemas; folds SQL `CREATE TABLE` + `ALTER TABLE` migrations; parses merged Excel cells and Chinese/English KV headers.
+- **High-SNR Open Discovery Denoising**: Filters HTML/semver/delta/count noise, stops unitless numbers from being coerced into `CNY`, and prevents non-domain time identifiers from leaking false calendar-day rules.
+
+### Thread-Isolated Z3 SMT Solver 2.0 & Normalizer Expansion
+- **Per-Thread Isolated `z3.Context()`**: Eliminates global `z3.main_ctx()` contention (recycled every 512 solves) with bounded thread-safe condition overlap memoization, verified crash-free under 8-thread concurrent scans and FastAPI load.
+- **Compound Boolean `condition_expr` AST (`And`/`Or`/`Not`)**: Proves `OR` branches and `else` De Morgan negations without false positives; generalizes open/closed/half-open intervals (`[a, b]`, `(a, b]`, `!=`, negative domains).
+- **New Dimensions & Rate Units**: Added `throughput` (`qps`, `rps`, `rpm`, `rph`, `rpd`, `B/s..GiB/s`, `次/秒..次/天`), `data_size` (SI `B/KB/MB/GB/TB` and IEC `KiB/MiB/GiB/TiB`, with `storage`/`bytes`/`size`/`memory` dimension aliases), and `bps` / `‰` rate normalization (`50 bps == 5‰ == 0.5% == 0.005`).
+- **Directional Refinement Proving & Concept Star Reduction**: Added `.driftradar.yaml` `refinement_policy` (`allow_stricter_edge` / `stricter_edge_severity`) to downgrade defensive `strict_refinement` while still blocking loosening contradictions; added currency-bucketed `unsat_core` deadlock isolation, chained cross-concept assertions (`0 < a <= b` with div-by-zero guards), and `concept_clusters` star reduction.
+
+### Patcher 2.0 (2PC Atomic Commit & Rollback), Ratchet & Enterprise Security
+- **Span-Ordered Reverse Rewriting + Gate A Syntax Self-Check + 2PC Atomic Rollback**: Validates patched Python/JSON/YAML/TOML/SQL syntax before committing, handles JSON float-to-semver string quoting safely, commits multi-file edits via two-phase commit (`.driftradar/tx/<tx_id>/`), and supports `drift-radar patch list` / `drift-radar patch rollback [tx_id]`.
+- **Drift Ratchet (`baseline snapshot` + `--ratchet`)**: Exports `ratchet.v1` fingerprint snapshots and gates CI strictly on newly introduced or severity-upgraded contradictions.
+- **9-Channel End-to-End Credential Redaction (`drift_radar/redaction.py`)**: Scrubs API keys, tokens, passwords, PEM private keys, and URL credentials across excerpts, JSON, HTML, SARIF, Unified Diffs, PR Comments, `invariants.v1`, Web API, and MCP responses.
+- **Zero-Trust Sandboxes & Hardening**: Enforced HTTP 403 root sandboxing across Web Workbench (`allowed_root`) and MCP Server (`DRIFTRADAR_ALLOWED_ROOT`), mandatory `reviewed_root`/`reviewed_diff` pre-review tokens on real disk writes, PR Comment dynamic backtick-fence & HTML/table escape hardening, and SHA-256 same-mtime WAL cache invalidation with read-only `--cache-dir`.
+- **Expanded MCP & Additive `invariants.v1`**: Added `drift_explain_unsat` and `drift_verify_patch` (7 read-only sandboxed MCP tools total) and additive interval/condition/coordinate fields in `invariants.v1.json`.
+
+### Unified Dual-Theme Review Workbench 2.0
+- **Shared `oklch` Light/Dark Design System (`drift_radar/report_ui/*`)**: Unified offline single-file HTML report and live FastAPI Web Workbench with zero external CDN dependencies and zero native `window.confirm` popups.
+- **Interactive Directed SVG Conflict Topology Engine 2.0**: Authoritative anchor star badges, directed `anchor → drift` edges, zoom/fit controls, concept scoping, and click-to-filter jump into findings.
+- **Offline 3-State Review & Workbench Upgrades**: Added 3-state offline review (`确认修复` / `申请豁免` / `已知接受`) with 50-step `Ctrl+Z` undo, PR Comment / Ignore YAML exports, Concept Star Ruler, Fine-Grained Patch Cherry-Pick & 2PC Rollback panel, Dynamic Multi-Dimensional Z3 Sandbox 2.0, and CLI `--version` / `-V`.
+- **15-Scenario Enterprise Benchmark** (`36/36`, `100.0%` Precision/Recall/F1, `0` hard-negative FPs, `32` Z3-verified) and **168/168** unit tests.
+
 ## [2.3.0] — 2026-12-25
 
 ### Performance & Scale

@@ -8,17 +8,21 @@ from pathlib import Path
 from typing import Optional
 
 from drift_radar.concepts import ConceptRegistry
-from drift_radar.conditions import deduplicate_conditions, parse_scope_conditions
+from drift_radar.conditions import deduplicate_conditions, parse_scope_conditions, predicates_to_expr
 from drift_radar.extractors.base import BaseExtractor, rel_posix_path
 from drift_radar.models import ArtifactSource, AtomicInvariant, MediumType, NormalizedQuantity
 from drift_radar.normalizer import (
+    extract_quantity_from_clause,
     normalize_boolean,
     normalize_currency,
+    normalize_data_size,
     normalize_duration,
     normalize_operator,
     normalize_rate,
+    normalize_throughput,
     normalize_version,
 )
+from drift_radar.redaction import is_sensitive_key, redact_secrets
 
 
 def _pick_col(row: dict[str, str], candidates: tuple[str, ...]) -> str:
@@ -38,44 +42,82 @@ def build_table_quantity(
     context: str,
 ) -> Optional[NormalizedQuantity]:
     """Shared deterministic quantity normalizer for CSV and Excel table rows."""
+    val_clean = val_raw.strip()
     if dimension == "version":
-        return normalize_version(val_raw)
+        return normalize_version(val_clean)
     if dimension == "boolean":
-        return normalize_boolean(val_raw, context_text=context)
+        return normalize_boolean(val_clean, context_text=context)
+    # Support interval syntax `[0, 100)` or `7~14` directly in table cells
+    if val_clean.startswith(("[", "(")) or "~" in val_clean or "～" in val_clean:
+        q_iv = extract_quantity_from_clause(f"{val_clean} {unit_raw}".strip(), dimension, op)
+        if q_iv is not None:
+            return q_iv
+    # Support embedded units/operators in a single value cell when no separate unit column is given (e.g. "30 天", "5000 元", "7 个工作日")
+    if not unit_raw.strip() and not val_clean.replace(",", "").replace(".", "").replace("-", "").isdigit():
+        q_emb = extract_quantity_from_clause(val_clean, dimension, op)
+        if q_emb is not None:
+            if basis_raw and not q_emb.basis:
+                q_emb = q_emb.model_copy(update={"basis": basis_raw.strip().lower()})
+            return q_emb
     if dimension == "duration":
         return normalize_duration(
-            val_raw,
+            val_clean,
             unit_raw or "天",
             operator=op,
             context_text=context,
             explicit_basis=basis_raw or None,
-            raw_value=f"{val_raw} {unit_raw}".strip(),
+            raw_value=f"{val_clean} {unit_raw}".strip(),
         )
     if dimension == "currency":
         return normalize_currency(
-            val_raw,
+            val_clean,
             unit_raw or "元",
             operator=op,
             context_text=context,
             explicit_basis=basis_raw or None,
-            raw_value=f"{val_raw} {unit_raw}".strip(),
+            raw_value=f"{val_clean} {unit_raw}".strip(),
         )
     if dimension == "rate":
         return normalize_rate(
-            val_raw,
+            val_clean,
             unit_raw,
             operator=op,
             context_text=context,
             explicit_basis=basis_raw or None,
-            raw_value=f"{val_raw}{unit_raw if unit_raw == '%' else ''}".strip(),
+            raw_value=f"{val_clean}{unit_raw if unit_raw in {'%', '‰'} else (' ' + unit_raw if unit_raw else '')}".strip(),
+        )
+    if dimension == "throughput":
+        return normalize_throughput(
+            val_clean,
+            unit_raw or "qps",
+            operator=op,
+            context_text=context,
+            raw_value=f"{val_clean} {unit_raw}".strip(),
+        )
+    if dimension == "data_size":
+        return normalize_data_size(
+            val_clean,
+            unit_raw or "B",
+            operator=op,
+            context_text=context,
+            raw_value=f"{val_clean} {unit_raw}".strip(),
         )
     if dimension == "count":
+        u_low = unit_raw.strip().lower()
+        if u_low in {"qps", "rps", "rpm", "rph", "rpd", "req/s", "req/min", "次/秒", "次/分钟", "次/小时", "次/天"}:
+            return normalize_throughput(
+                val_clean,
+                unit_raw,
+                operator=op,
+                context_text=context,
+                raw_value=f"{val_clean} {unit_raw}".strip(),
+            )
         try:
-            num = float(str(val_raw).replace(",", "").strip())
+            num = float(str(val_clean).replace(",", "").strip())
         except ValueError:
             return None
         return NormalizedQuantity(
-            raw_value=f"{val_raw} {unit_raw}".strip(),
+            raw_value=f"{val_clean} {unit_raw}".strip(),
             value=num,
             canonical_unit="count",
             dimension="count",
@@ -137,6 +179,8 @@ class TableCSVExtractor(BaseExtractor):
 
             if not metric and not notes_raw:
                 continue
+            if metric and is_sensitive_key(metric):
+                continue
 
             spec = registry.match_csv_metric(metric) or registry.match_text_clause(notes_raw, exclude_version=False)
             if spec is None or not val_raw:
@@ -152,13 +196,14 @@ class TableCSVExtractor(BaseExtractor):
             _, cond_preds = parse_scope_conditions(cond_raw) if cond_raw else ("global", [])
             all_conds = deduplicate_conditions(scope_preds + cond_preds)
 
-            excerpt = raw_lines[line_no - 1].strip()[:240] if line_no <= len(raw_lines) else context[:240]
+            excerpt = redact_secrets(raw_lines[line_no - 1].strip() if line_no <= len(raw_lines) else context)[:240]
             invariants.append(
                 AtomicInvariant(
                     concept_key=spec.key,
                     concept_label=spec.label,
                     scope=norm_scope,
                     conditions=all_conds,
+                    condition_expr=predicates_to_expr(all_conds),
                     quantity=qty,
                     source=ArtifactSource(
                         path=rel_path,
@@ -169,6 +214,7 @@ class TableCSVExtractor(BaseExtractor):
                         excerpt=excerpt,
                         doc_version=table_version,
                         effective_date=eff_raw,
+                        canonical_coord=f"row:{line_no}",
                     ),
                     extraction_method="csv_row",
                 )

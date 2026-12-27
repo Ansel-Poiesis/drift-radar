@@ -115,7 +115,15 @@ class TestReviewReport(unittest.TestCase):
             other = self.root.parent / "other"
             shutil.copytree(self.root, other)
             status, _ = post_json("/api/patch/apply", {**patch, "target": str(other)})
+            self.assertEqual(status, 403)
+
+            inner_other = self.root / "other_sub"
+            inner_other.mkdir()
+            (inner_other / "policy.md").write_text("客户在 7 天内可申请全额退款。\n", encoding="utf8")
+            (inner_other / "svc.py").write_text("MAX_REFUND_WINDOW_DAYS = 14\n", encoding="utf8")
+            status, _ = post_json("/api/patch/apply", {**patch, "target": str(inner_other)})
             self.assertEqual(status, 409)
+            shutil.rmtree(inner_other)
 
             src = self.root / "frontend_rules.ts"
             current = src.read_text(encoding="utf8").replace("3000", "3333")

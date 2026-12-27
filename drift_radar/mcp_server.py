@@ -1,21 +1,25 @@
-"""Zero-dependency read-only JSON-RPC 2.0 stdio MCP Server for DriftRadar v2.0."""
+"""Zero-dependency sandboxed read-only JSON-RPC 2.0 stdio MCP Server for DriftRadar v3.0."""
 
 from __future__ import annotations
 
 import json
+import os
 import sys
 import tempfile
 from pathlib import Path
 from typing import Any, Optional, TextIO
 
+from drift_radar import __version__
 from drift_radar.concepts import ConceptRegistry
 from drift_radar.engine import DriftCompiler
 from drift_radar.interop import build_invariants_manifest
 from drift_radar.models import Severity, SEVERITY_RANK
-from drift_radar.patcher import build_combined_unified_diff
+from drift_radar.patcher import build_combined_unified_diff, verify_patch_candidate
+from drift_radar.redaction import redact_diff, redact_secrets, redact_structure
+from drift_radar.smt_solver import explain_unsat_core
 
 SERVER_NAME = "drift-radar"
-SERVER_VERSION = "2.3.0"
+SERVER_VERSION = __version__
 PROTOCOL_VERSION = "2024-11-05"
 
 TOOLS: list[dict[str, Any]] = [
@@ -29,7 +33,7 @@ TOOLS: list[dict[str, Any]] = [
         "inputSchema": {
             "type": "object",
             "properties": {
-                "target": {"type": "string", "description": "Directory or file path to scan."},
+                "target": {"type": "string", "description": "Directory or file path inside allowed_root to scan."},
                 "min_severity": {
                     "type": "string",
                     "enum": ["low", "medium", "high", "critical"],
@@ -61,7 +65,7 @@ TOOLS: list[dict[str, Any]] = [
         "inputSchema": {
             "type": "object",
             "properties": {
-                "target": {"type": "string", "description": "Directory path to inspect."},
+                "target": {"type": "string", "description": "Directory path inside allowed_root to inspect."},
                 "concept_key": {"type": "string", "description": "Optional canonical concept key filter."},
                 "medium": {
                     "type": "string",
@@ -76,12 +80,12 @@ TOOLS: list[dict[str, Any]] = [
         "name": "drift_export_invariants",
         "description": (
             "Export the canonical `invariants.v1` JSON manifest (authoritative values, code aliases, "
-            "witness values) consumable by PR-Autopsy and ToxiLLM."
+            "conditions, bounds, witness values) consumable by CiteFlow, PR-Autopsy, and ToxiLLM."
         ),
         "inputSchema": {
             "type": "object",
             "properties": {
-                "target": {"type": "string", "description": "Directory path to scan."},
+                "target": {"type": "string", "description": "Directory path inside allowed_root to scan."},
             },
             "required": ["target"],
         },
@@ -95,7 +99,7 @@ TOOLS: list[dict[str, Any]] = [
         "inputSchema": {
             "type": "object",
             "properties": {
-                "target": {"type": "string", "description": "Baseline repository directory."},
+                "target": {"type": "string", "description": "Baseline repository directory inside allowed_root."},
                 "clause_text": {"type": "string", "description": "Proposed rule text or code snippet."},
                 "medium": {
                     "type": "string",
@@ -110,13 +114,13 @@ TOOLS: list[dict[str, Any]] = [
     {
         "name": "drift_generate_patch",
         "description": (
-            "Generate a read-only `git apply`-compatible unified diff aligning drifting files to "
-            "authoritative business baselines without modifying disk."
+            "Generate a read-only, secret-redacted `git apply`-compatible unified diff aligning drifting files "
+            "to authoritative business baselines without modifying disk."
         ),
         "inputSchema": {
             "type": "object",
             "properties": {
-                "target": {"type": "string", "description": "Directory path to scan."},
+                "target": {"type": "string", "description": "Directory path inside allowed_root to scan."},
                 "open_discovery": {
                     "type": "boolean",
                     "default": False,
@@ -126,16 +130,60 @@ TOOLS: list[dict[str, Any]] = [
             "required": ["target"],
         },
     },
+    {
+        "name": "drift_explain_unsat",
+        "description": (
+            "Read-only Z3 SMT formal explanation of all UNSAT minimal conflict cores and disjoint "
+            "contradictions inside a repository, optionally scoped to a single concept_key."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "target": {"type": "string", "description": "Directory path inside allowed_root to analyze."},
+                "concept_key": {
+                    "type": "string",
+                    "description": "Optional concept_key filter (omit to explain all UNSAT cores).",
+                },
+            },
+            "required": ["target"],
+        },
+    },
+    {
+        "name": "drift_verify_patch",
+        "description": (
+            "Read-only Verify-Before-Commit simulation: validates syntax (Gate A) and re-compiles an isolated "
+            "in-memory copy (Gate B) to prove proposed patches resolve contradictions without regressions."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "target": {"type": "string", "description": "Directory path inside allowed_root to verify."},
+                "open_discovery": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "Enable zero-config offline open-domain clustering.",
+                },
+                "finding_ids": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Optional subset of finding IDs or fingerprints to verify.",
+                },
+            },
+            "required": ["target"],
+        },
+    },
 ]
 
 
-def _compact_finding(f) -> dict[str, Any]:
+def _compact_finding(f: Any) -> dict[str, Any]:
     return {
         "id": f.id,
         "severity": f.severity.value,
         "conflict_type": f.conflict_type.value,
         "concept_key": f.concept_key,
-        "title": f.title,
+        "refinement_relation": f.refinement_relation,
+        "fingerprint": f.fingerprint,
+        "title": redact_secrets(f.title),
         "left": {
             "location": f.left.source.location_label,
             "medium": f.left.source.medium.value,
@@ -146,7 +194,7 @@ def _compact_finding(f) -> dict[str, Any]:
             "medium": f.right.source.medium.value,
             "value": f.right.quantity.display_compact(),
         },
-        "witness": f.witness_summary,
+        "witness": redact_secrets(f.witness_summary) if f.witness_summary else None,
         "witness_context": f.witness_context,
         "smt_verified": f.smt_verified,
         "suggested_value": f.patch_suggestions[0].suggested_value if f.patch_suggestions else None,
@@ -154,10 +202,32 @@ def _compact_finding(f) -> dict[str, Any]:
 
 
 class DriftRadarMCPServer:
-    """Stateless, read-only JSON-RPC 2.0 MCP handler for DriftRadar."""
+    """Stateless, sandboxed, read-only JSON-RPC 2.0 MCP handler for DriftRadar v3.0."""
 
-    def __init__(self, compiler: Optional[DriftCompiler] = None) -> None:
+    def __init__(
+        self,
+        compiler: Optional[DriftCompiler] = None,
+        *,
+        allowed_root: Optional[Path | str] = None,
+    ) -> None:
         self.compiler = compiler or DriftCompiler()
+        env_root = os.environ.get("DRIFTRADAR_ALLOWED_ROOT", "").strip()
+        if allowed_root is not None:
+            self.allowed_root = Path(allowed_root).expanduser().resolve()
+        elif env_root:
+            self.allowed_root = Path(env_root).expanduser().resolve()
+        else:
+            self.allowed_root = Path.cwd().resolve()
+
+    def _resolve_target(self, raw_target: str) -> Path:
+        target = Path(str(raw_target)).expanduser().resolve()
+        if not target.is_relative_to(self.allowed_root):
+            raise PermissionError(
+                f"Access denied (403): target '{raw_target}' is outside allowed_root '{self.allowed_root.as_posix()}'"
+            )
+        if not target.exists():
+            raise FileNotFoundError(f"Path not found: {target}")
+        return target
 
     def handle_request(self, req: dict[str, Any]) -> Optional[dict[str, Any]]:
         method = req.get("method")
@@ -188,7 +258,7 @@ class DriftRadarMCPServer:
             name = params.get("name")
             arguments = params.get("arguments") or {}
             try:
-                payload = self._dispatch_tool(str(name), arguments)
+                payload = redact_structure(self._dispatch_tool(str(name), arguments))
                 return {
                     "jsonrpc": "2.0",
                     "id": req_id,
@@ -202,7 +272,7 @@ class DriftRadarMCPServer:
                     "jsonrpc": "2.0",
                     "id": req_id,
                     "result": {
-                        "content": [{"type": "text", "text": f"Error: {exc}"}],
+                        "content": [{"type": "text", "text": redact_secrets(f"Error: {exc}")}],
                         "isError": True,
                     },
                 }
@@ -215,9 +285,7 @@ class DriftRadarMCPServer:
 
     def _dispatch_tool(self, name: str, args: dict[str, Any]) -> dict[str, Any]:
         if name == "drift_scan_directory":
-            target = Path(str(args["target"])).resolve()
-            if not target.exists():
-                raise FileNotFoundError(f"Path not found: {target}")
+            target = self._resolve_target(args["target"])
             min_sev = Severity(str(args.get("min_severity", "low")).lower())
             max_findings = max(1, min(int(args.get("max_findings", 20)), 100))
             open_disc = bool(args.get("open_discovery", False))
@@ -232,6 +300,7 @@ class DriftRadarMCPServer:
                 "engine_version": report.engine_version,
                 "stats": report.stats,
                 "deadlocks": report.deadlocks,
+                "concept_clusters": report.concept_clusters,
                 "warnings": report.warnings,
                 "returned_findings": len(filtered[:max_findings]),
                 "truncated": len(filtered) > max_findings,
@@ -239,9 +308,7 @@ class DriftRadarMCPServer:
             }
 
         if name == "drift_list_invariants":
-            target = Path(str(args["target"])).resolve()
-            if not target.exists():
-                raise FileNotFoundError(f"Path not found: {target}")
+            target = self._resolve_target(args["target"])
             concept_filter = args.get("concept_key")
             medium_filter = args.get("medium")
 
@@ -258,6 +325,7 @@ class DriftRadarMCPServer:
                         "concept_key": inv.concept_key,
                         "concept_label": inv.concept_label,
                         "conditions": [c.display() for c in inv.conditions],
+                        "condition_expr": inv.condition_expr,
                         "display": inv.quantity.display_compact(),
                         "location": inv.source.location_label,
                         "medium": inv.source.medium.value,
@@ -267,16 +335,12 @@ class DriftRadarMCPServer:
             return {"count": len(items), "invariants": items}
 
         if name == "drift_export_invariants":
-            target = Path(str(args["target"])).resolve()
-            if not target.exists():
-                raise FileNotFoundError(f"Path not found: {target}")
+            target = self._resolve_target(args["target"])
             report = self.compiler.scan(target)
             return build_invariants_manifest(report)
 
         if name == "drift_check_clause":
-            target = Path(str(args["target"])).resolve()
-            if not target.exists():
-                raise FileNotFoundError(f"Path not found: {target}")
+            target = self._resolve_target(args["target"])
             clause_text = str(args["clause_text"])
             medium_str = str(args.get("medium", "prompt")).lower()
             ext_map = {"doc": ".md", "prompt": ".yaml", "code": ".py"}
@@ -320,13 +384,13 @@ class DriftRadarMCPServer:
             }
 
         if name == "drift_generate_patch":
-            target = Path(str(args["target"])).resolve()
-            if not target.exists():
-                raise FileNotFoundError(f"Path not found: {target}")
+            target = self._resolve_target(args["target"])
             open_disc = bool(args.get("open_discovery", False))
             compiler = DriftCompiler(open_discovery=open_disc, attach_patches=True)
             report = compiler.scan(target)
-            diff_text = build_combined_unified_diff(report, root_dir=target if target.is_dir() else target.parent)
+            diff_text = redact_diff(
+                build_combined_unified_diff(report, root_dir=target if target.is_dir() else target.parent)
+            )
             patched_files = sorted(
                 {
                     ps.target_path
@@ -341,17 +405,51 @@ class DriftRadarMCPServer:
                 "unified_diff": diff_text,
             }
 
+        if name == "drift_explain_unsat":
+            target = self._resolve_target(args["target"])
+            concept_filter = args.get("concept_key")
+            report = self.compiler.scan(target)
+            unsat_cores = explain_unsat_core(report.invariants, concept_key=concept_filter)
+            disjoint_findings = [
+                _compact_finding(f)
+                for f in report.findings
+                if f.interval_disjoint and (not concept_filter or f.concept_key == concept_filter)
+            ]
+            return {
+                "project_root": report.project_root,
+                "concept_filter": concept_filter,
+                "unsat_core_count": len(unsat_cores),
+                "unsat_cores": unsat_cores,
+                "disjoint_finding_count": len(disjoint_findings),
+                "disjoint_findings": disjoint_findings,
+            }
+
+        if name == "drift_verify_patch":
+            target = self._resolve_target(args["target"])
+            open_disc = bool(args.get("open_discovery", False))
+            finding_ids = args.get("finding_ids")
+            compiler = DriftCompiler(open_discovery=open_disc, attach_patches=True)
+            report = compiler.scan(target)
+            return verify_patch_candidate(
+                report,
+                root_dir=target if target.is_dir() else target.parent,
+                select_ids=finding_ids,
+                open_discovery=open_disc,
+            )
+
         raise ValueError(f"Unknown tool: {name}")
 
 
 def serve_stdio(
     stdin: Optional[TextIO] = None,
     stdout: Optional[TextIO] = None,
+    *,
+    allowed_root: Optional[Path | str] = None,
 ) -> None:
     """Run line-delimited JSON-RPC 2.0 stdio loop for MCP clients."""
     in_stream = stdin or sys.stdin
     out_stream = stdout or sys.stdout
-    server = DriftRadarMCPServer()
+    server = DriftRadarMCPServer(allowed_root=allowed_root)
 
     for raw_line in in_stream:
         line = raw_line.strip()

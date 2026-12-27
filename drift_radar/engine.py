@@ -1,11 +1,16 @@
-"""Cross-medium invariant graph and contradiction compiler (v2.0 with Z3 SMT & open discovery)."""
+"""Cross-medium invariant graph and contradiction compiler (v3.0 with isolated Z3 SMT, refinement proofs & star clusters)."""
 
 from __future__ import annotations
 
+import hashlib
+import math
+import re
 from collections import defaultdict
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional
+
+import yaml
 
 from drift_radar import __version__
 from drift_radar.cache import (
@@ -17,6 +22,7 @@ from drift_radar.cache import (
 )
 from drift_radar.concepts import AuthorityPolicy, ConceptRegistry, ProjectPolicyConfig
 from drift_radar.extractors.base import ExtractorRegistry
+from drift_radar.history import finding_fingerprint
 from drift_radar.llm_discovery import SemanticDiscoverer, materialize_discovered_invariants
 from drift_radar.models import (
     ArtifactSummary,
@@ -31,13 +37,16 @@ from drift_radar.models import (
     SEVERITY_RANK,
 )
 from drift_radar.normalizer import compare_version_tuples, normalize_version
+from drift_radar.redaction import is_sensitive_key, redact_secrets
 from drift_radar.smt_solver import (
-    check_conditions_overlap,
+    canonical_condition_expr_key,
+    check_invariants_overlap,
     detect_concept_deadlocks,
     detect_tier_inversions,
     evaluate_cross_concept_assertions,
     solve_smt_conflict,
 )
+from drift_radar.solver import compute_refinement_relation, should_enforce_non_negative
 from drift_radar.suppressions import (
     apply_suppressions,
     load_ledger_suppressions,
@@ -127,6 +136,9 @@ METHOD_PRIORITY: dict[str, int] = {
     "llm_semantic_discovery": 6,
 }
 
+_QPS_RE = re.compile(r"(?i)(?:qps|req(?:uests?)?\s*/\s*s(?:ec(?:ond)?)?|次\s*/\s*秒)")
+_RPM_RE = re.compile(r"(?i)(?:rpm|req(?:uests?)?\s*/\s*min(?:ute)?|次\s*/\s*分(?:钟)?)")
+
 
 def _parse_version_sort_key(ver_str: Optional[str]) -> tuple[int, ...]:
     if not ver_str:
@@ -161,6 +173,270 @@ def _is_lower_bound(op: Operator) -> bool:
     return op in {Operator.GTE, Operator.GT}
 
 
+def _full_cond_sig(inv: AtomicInvariant) -> tuple[tuple[tuple[str, str, str], ...], str]:
+    return (inv.condition_signature(), canonical_condition_expr_key(inv.condition_expr))
+
+
+def _load_refinement_policy(root_dir: Path) -> dict[str, Any]:
+    """Load optional `refinement_policy` block from `.driftradar.yaml` without mutating concepts.py."""
+    for name in (".driftradar.yaml", ".driftradar.yml"):
+        cfg_path = root_dir / name
+        if cfg_path.is_file():
+            try:
+                data = yaml.safe_load(cfg_path.read_text(encoding="utf-8-sig")) or {}
+            except Exception:
+                return {}
+            if isinstance(data, dict) and isinstance(data.get("refinement_policy"), dict):
+                return dict(data["refinement_policy"])
+            return {}
+    return {}
+
+
+def _sanitize_and_canonicalize_invariants(invariants: list[AtomicInvariant]) -> list[AtomicInvariant]:
+    """Defense-in-depth secret redaction + throughput rate canonicalization at IR boundary."""
+    cleaned: list[AtomicInvariant] = []
+    for inv in invariants:
+        if inv.source.symbol and is_sensitive_key(inv.source.symbol):
+            continue
+        inv.source.excerpt = redact_secrets(inv.source.excerpt)
+        # Defensive throughput normalization if an extractor emitted raw `qps`/`rpm` inside `count`
+        q = inv.quantity
+        if q.dimension == "count" and q.value is not None:
+            raw_probe = f"{q.raw_value} {inv.source.symbol or ''}"
+            if _QPS_RE.search(raw_probe):
+                inv.quantity = q.model_copy(
+                    update={
+                        "dimension": "throughput",
+                        "canonical_unit": "req_per_sec",
+                        "comparable_value": float(q.value),
+                    }
+                )
+            elif _RPM_RE.search(raw_probe):
+                inv.quantity = q.model_copy(
+                    update={
+                        "dimension": "throughput",
+                        "canonical_unit": "req_per_min",
+                        "comparable_value": float(q.value) / 60.0,
+                    }
+                )
+        cleaned.append(inv)
+    return cleaned
+
+
+def _merge_compatible_bilateral_bounds(file_invs: list[AtomicInvariant]) -> list[AtomicInvariant]:
+    """Merge compatible lower+upper bounds from the same file/concept/condition into a single Operator.BETWEEN.
+
+    Eliminates false-positive POLARITY_CONFLICT on valid bilateral bounds such as Pydantic `Field(ge=1, le=30)`
+    or SQL `CHECK (x >= 1 AND x <= 30)`, while leaving empty-intersection bounds (e.g. `ge=30, le=7`) unmerged
+    so they surface as formal UNSAT deadlocks.
+    """
+    if len(file_invs) < 2:
+        return file_invs
+
+    # Partition into compatible groups by (dimension, currency_unit, basis, polarity)
+    def _compat_key(inv: AtomicInvariant) -> tuple[str, str, str, str]:
+        q = inv.quantity
+        u = q.canonical_unit if q.dimension == "currency" else ""
+        return (q.dimension, u, q.basis or "", q.polarity or "")
+
+    groups: dict[tuple[str, str, str, str], list[AtomicInvariant]] = defaultdict(list)
+    for inv in file_invs:
+        groups[_compat_key(inv)].append(inv)
+
+    merged_out: list[AtomicInvariant] = []
+    for _ckey, grp in groups.items():
+        lowers = [i for i in grp if _is_lower_bound(i.quantity.operator)]
+        uppers = [i for i in grp if _is_upper_bound(i.quantity.operator)]
+        others = [i for i in grp if not _is_lower_bound(i.quantity.operator) and not _is_upper_bound(i.quantity.operator)]
+
+        if not lowers or not uppers:
+            merged_out.extend(grp)
+            continue
+
+        # Only merge when there is a single consistent lower value and single consistent upper value
+        # (if there are conflicting lowers or conflicting uppers, keep them so intra-file drift is caught!)
+        lo_vals = {
+            (round(float(i.quantity.comparable_value if i.quantity.comparable_value is not None else i.quantity.value), 9), i.quantity.operator)  # type: ignore[arg-type]
+            for i in lowers
+            if (i.quantity.comparable_value is not None or i.quantity.value is not None)
+        }
+        hi_vals = {
+            (round(float(i.quantity.comparable_value if i.quantity.comparable_value is not None else i.quantity.value), 9), i.quantity.operator)  # type: ignore[arg-type]
+            for i in uppers
+            if (i.quantity.comparable_value is not None or i.quantity.value is not None)
+        }
+        if len(lo_vals) != 1 or len(hi_vals) != 1:
+            merged_out.extend(grp)
+            continue
+
+        lo_inv = lowers[0]
+        hi_inv = uppers[0]
+        lo_comp = float(lo_inv.quantity.comparable_value if lo_inv.quantity.comparable_value is not None else lo_inv.quantity.value)  # type: ignore[arg-type]
+        hi_comp = float(hi_inv.quantity.comparable_value if hi_inv.quantity.comparable_value is not None else hi_inv.quantity.value)  # type: ignore[arg-type]
+        lo_inc = lo_inv.quantity.operator == Operator.GTE
+        hi_inc = hi_inv.quantity.operator == Operator.LTE
+
+        non_empty = (lo_comp < hi_comp - 1e-9) or (
+            math.isclose(lo_comp, hi_comp, rel_tol=0.0, abs_tol=1e-9) and lo_inc and hi_inc
+        )
+        if not non_empty:
+            # Empty intersection (e.g. ge=30 and le=7) -> leave unmerged to trigger POLARITY_CONFLICT + UNSAT deadlock!
+            merged_out.extend(grp)
+            continue
+
+        lo_raw_val = lo_inv.quantity.value if lo_inv.quantity.value is not None else lo_comp
+        hi_raw_val = hi_inv.quantity.value if hi_inv.quantity.value is not None else hi_comp
+        lb = "[" if lo_inc else "("
+        rb = "]" if hi_inc else ")"
+        primary_src = lo_inv.source if lo_inv.source.line_start <= hi_inv.source.line_start else hi_inv.source
+        combined_src = primary_src.model_copy(
+            update={
+                "line_start": min(lo_inv.source.line_start, hi_inv.source.line_start),
+                "line_end": max(lo_inv.source.line_end, hi_inv.source.line_end),
+                "span": None if lo_inv.source.span != hi_inv.source.span else primary_src.span,
+            }
+        )
+        merged_qty = lo_inv.quantity.model_copy(
+            update={
+                "raw_value": f"{lb}{lo_inv.quantity.raw_value}, {hi_inv.quantity.raw_value}{rb}",
+                "value": float(lo_raw_val),
+                "upper_value": float(hi_raw_val),
+                "comparable_value": lo_comp,
+                "comparable_upper": hi_comp,
+                "lower_inclusive": lo_inc,
+                "upper_inclusive": hi_inc,
+                "operator": Operator.BETWEEN,
+            }
+        )
+        merge_note = f"同文件双边区间归并: L{lo_inv.source.line_start} ∧ L{hi_inv.source.line_start}"
+        merged_inv = lo_inv.model_copy(
+            update={
+                "quantity": merged_qty,
+                "source": combined_src,
+                "notes": f"{lo_inv.notes}; {merge_note}" if lo_inv.notes else merge_note,
+            }
+        )
+        merged_out.append(merged_inv)
+        merged_out.extend(others)
+
+    return merged_out
+
+
+def _build_concept_clusters(
+    invariants: list[AtomicInvariant],
+    findings: list[ContradictionFinding],
+    authority: Optional[AuthorityPolicy] = None,
+) -> list[dict[str, Any]]:
+    """Aggregate per-concept star topology: 1 authoritative anchor -> K drifting nodes + aligned nodes."""
+    auth_key = lambda inv: _authority_sort_key(inv, authority)
+    by_concept: dict[tuple[str, str], list[AtomicInvariant]] = defaultdict(list)
+    for inv in invariants:
+        by_concept[(inv.concept_key, inv.scope)].append(inv)
+
+    findings_by_concept: dict[tuple[str, str], list[ContradictionFinding]] = defaultdict(list)
+    for f in findings:
+        findings_by_concept[(f.concept_key, f.left.scope)].append(f)
+
+    clusters: list[dict[str, Any]] = []
+    for (concept_key, scope), group in sorted(by_concept.items()):
+        # Deduplicate to one representative per (path, full_cond_sig)
+        by_file: dict[tuple[str, Any], list[AtomicInvariant]] = defaultdict(list)
+        for inv in group:
+            by_file[(inv.source.path, _full_cond_sig(inv))].append(inv)
+        reps: list[AtomicInvariant] = []
+        for items in by_file.values():
+            items.sort(key=lambda x: (METHOD_PRIORITY.get(x.extraction_method, 9), x.source.line_start))
+            reps.append(items[0])
+
+        reps.sort(key=lambda x: (x.source.path, x.source.line_start))
+        reps.sort(key=auth_key, reverse=True)
+        anchor = reps[0]
+
+        c_findings = findings_by_concept.get((concept_key, scope), [])
+        drifting_map: dict[str, dict[str, Any]] = {}
+        for f in c_findings:
+            # Identify the non-anchor side (or right side for intra-file/symmetric findings)
+            target_inv = (
+                f.right
+                if f.left.source.location_label == anchor.source.location_label
+                else (f.left if f.right.source.location_label == anchor.source.location_label else f.right)
+            )
+            loc = target_inv.source.location_label
+            entry = drifting_map.get(loc)
+            auto_patchable = any(ps.auto_applicable for ps in f.patch_suggestions)
+            if entry is None:
+                drifting_map[loc] = {
+                    "path": target_inv.source.path,
+                    "location": loc,
+                    "medium": target_inv.source.medium.value,
+                    "display": target_inv.quantity.display_compact(),
+                    "conditions": target_inv.condition_display(),
+                    "finding_ids": [f.id],
+                    "severity": f.severity.value,
+                    "conflict_types": [f.conflict_type.value],
+                    "refinement_relation": f.refinement_relation,
+                    "auto_patchable": auto_patchable,
+                }
+            else:
+                if f.id not in entry["finding_ids"]:
+                    entry["finding_ids"].append(f.id)
+                if f.conflict_type.value not in entry["conflict_types"]:
+                    entry["conflict_types"].append(f.conflict_type.value)
+                if SEVERITY_RANK[f.severity] > SEVERITY_RANK[Severity(entry["severity"])]:
+                    entry["severity"] = f.severity.value
+                entry["auto_patchable"] = entry["auto_patchable"] or auto_patchable
+
+        drifting_locs = set(drifting_map.keys())
+        aligned_nodes = [
+            {
+                "path": r.source.path,
+                "location": r.source.location_label,
+                "medium": r.source.medium.value,
+                "display": r.quantity.display_compact(),
+                "conditions": r.condition_display(),
+            }
+            for r in reps[1:]
+            if r.source.location_label not in drifting_locs
+        ]
+        max_sev: Optional[str] = None
+        if c_findings:
+            best_sev = max((f.severity for f in c_findings), key=lambda s: SEVERITY_RANK[s])
+            max_sev = best_sev.value
+
+        drifting_paths = {d["path"] for d in drifting_map.values()}
+        clusters.append(
+            {
+                "concept_key": concept_key,
+                "concept_label": anchor.concept_label,
+                "scope": scope,
+                "dimension": anchor.quantity.dimension,
+                "anchor": {
+                    "path": anchor.source.path,
+                    "location": anchor.source.location_label,
+                    "medium": anchor.source.medium.value,
+                    "display": anchor.quantity.display_compact(),
+                    "conditions": anchor.condition_display(),
+                },
+                "drifting_nodes": list(drifting_map.values()),
+                "aligned_nodes": aligned_nodes,
+                "finding_ids": [f.id for f in c_findings],
+                "finding_count": len(c_findings),
+                "max_severity": max_sev,
+                "min_fixes_required": len(drifting_paths),
+            }
+        )
+
+    clusters.sort(
+        key=lambda c: (
+            -(SEVERITY_RANK[Severity(c["max_severity"])] if c["max_severity"] else 0),
+            -c["finding_count"],
+            c["concept_key"],
+            c["scope"],
+        )
+    )
+    return clusters
+
+
 class DriftCompiler:
     """Scans heterogeneous enterprise artifacts and compiles cross-medium contradictions."""
 
@@ -173,6 +449,7 @@ class DriftCompiler:
         attach_patches: bool = True,
         use_cache: bool = False,
         respect_gitignore: bool = True,
+        cache_dir: Optional[Path] = None,
     ) -> None:
         self.extractor_registry = extractor_registry or ExtractorRegistry.default()
         self.concept_registry = concept_registry
@@ -181,6 +458,7 @@ class DriftCompiler:
         self.attach_patches = attach_patches
         self.use_cache = use_cache
         self.respect_gitignore = respect_gitignore
+        self.cache_dir = Path(cache_dir).resolve() if cache_dir is not None else None
 
     def discover_files(self, target_dir: Path) -> list[Path]:
         if target_dir.is_file():
@@ -197,7 +475,6 @@ class DriftCompiler:
         for dirpath, dirnames, filenames in os.walk(target_dir):
             cur_dir = Path(dirpath)
             rel_dir = cur_dir.relative_to(target_dir)
-            # Prune ignored directories in-place before descending (massive speedup on big repos!)
             kept_dirs: list[str] = []
             for d in sorted(dirnames):
                 if d in IGNORED_DIRS:
@@ -226,6 +503,7 @@ class DriftCompiler:
         root_dir = target_path.parent if target_path.is_file() else target_path
         registry = self.concept_registry or ConceptRegistry.for_project(root_dir)
         policy_cfg = ConceptRegistry.load_project_policy(root_dir)
+        refinement_policy = _load_refinement_policy(root_dir)
 
         files = self.discover_files(target_path)
         symbol_table = ProjectSymbolTable.build(files, root_dir)
@@ -234,12 +512,13 @@ class DriftCompiler:
         warnings: list[str] = []
         cache_hits = 0
         cache_misses = 0
+        file_digests: list[tuple[str, str]] = []
 
         ir_cache: Optional[IncrementalIRCache] = None
         if self.use_cache and self.discoverer is None and target_path.is_dir():
-            # Invalidate old extracted operators and cohorts without changing the SQLite schema.
-            ctx_fp = compute_context_fingerprint(root_dir, symbol_table.fingerprint(), f"{__version__}:ir2")
-            ir_cache = IncrementalIRCache(default_cache_db(root_dir), ctx_fp)
+            ctx_fp = compute_context_fingerprint(root_dir, symbol_table.fingerprint(), f"{__version__}:ir3")
+            cache_db = (self.cache_dir / "cache.db") if self.cache_dir is not None else default_cache_db(root_dir)
+            ir_cache = IncrementalIRCache(cache_db, ctx_fp)
 
         binary_exts = {".pdf", ".docx", ".xlsx", ".xlsm"}
         try:
@@ -256,6 +535,8 @@ class DriftCompiler:
                 file_meta = None
                 if ir_cache is not None:
                     extracted, file_meta = ir_cache.get(file_path, rel_key)
+                    if file_meta is not None:
+                        file_digests.append((rel_key, file_meta[2]))
                     if extracted is not None:
                         cache_hits += 1
 
@@ -270,8 +551,11 @@ class DriftCompiler:
                     except Exception as exc:
                         warnings.append(f"跳过异常文件 {rel_key}: {type(exc).__name__}: {exc}")
                         continue
+                    extracted = _sanitize_and_canonicalize_invariants(extracted)
                     if ir_cache is not None:
                         ir_cache.put(rel_key, file_meta, extracted)
+                else:
+                    extracted = _sanitize_and_canonicalize_invariants(extracted)
 
                 if self.discoverer is not None and file_path.suffix.lower() not in binary_exts:
                     raw_text = file_path.read_text(encoding="utf-8-sig", errors="replace")
@@ -290,7 +574,7 @@ class DriftCompiler:
                         medium=extractor.medium,
                         existing_keys_in_file=existing_keys,
                     )
-                    extracted.extend(discovered)
+                    extracted.extend(_sanitize_and_canonicalize_invariants(discovered))
                 all_invariants.extend(extracted)
 
                 doc_ver = next((inv.source.doc_version for inv in extracted if inv.source.doc_version), None)
@@ -309,22 +593,48 @@ class DriftCompiler:
                         effective_date=eff_date,
                     )
                 )
+
+            # Optional deterministic zero-config open-domain concept clustering (wired into WAL cache!)
+            if self.open_discovery:
+                open_invs: Optional[list[AtomicInvariant]] = None
+                od_fp = ""
+                if ir_cache is not None:
+                    h_od = hashlib.sha256()
+                    h_od.update(ir_cache.context_fingerprint.encode("utf-8"))
+                    for rk, dig in sorted(file_digests):
+                        h_od.update(f"{rk}:{dig}\n".encode("utf-8"))
+                    h_od.update(f"known:{len(all_invariants)}".encode("utf-8"))
+                    od_fp = h_od.hexdigest()[:24]
+                    cached_od = ir_cache.get_blob("__open_discovery_invariants__", od_fp)
+                    if isinstance(cached_od, list):
+                        try:
+                            open_invs = [AtomicInvariant.model_validate(item) for item in cached_od]
+                        except Exception:
+                            open_invs = None
+
+                if open_invs is None:
+                    from drift_radar.open_discovery import discover_open_domain_invariants
+
+                    open_invs = _sanitize_and_canonicalize_invariants(
+                        discover_open_domain_invariants(files, root_dir, all_invariants)
+                    )
+                    if ir_cache is not None and od_fp:
+                        ir_cache.put_blob(
+                            "__open_discovery_invariants__",
+                            od_fp,
+                            [inv.model_dump(mode="json") for inv in open_invs],
+                        )
+
+                if open_invs:
+                    all_invariants.extend(open_invs)
+                    counts_by_path: dict[str, int] = defaultdict(int)
+                    for inv in open_invs:
+                        counts_by_path[inv.source.path] += 1
+                    for art in artifacts:
+                        art.invariant_count += counts_by_path.get(art.path, 0)
         finally:
             if ir_cache is not None:
                 ir_cache.close()
-
-        # Optional deterministic zero-config open-domain concept clustering across all files
-        if self.open_discovery:
-            from drift_radar.open_discovery import discover_open_domain_invariants
-
-            open_invs = discover_open_domain_invariants(files, root_dir, all_invariants)
-            if open_invs:
-                all_invariants.extend(open_invs)
-                counts_by_path: dict[str, int] = defaultdict(int)
-                for inv in open_invs:
-                    counts_by_path[inv.source.path] += 1
-                for art in artifacts:
-                    art.invariant_count += counts_by_path.get(art.path, 0)
 
         # Assign deterministic sequential IDs
         all_invariants.sort(
@@ -333,13 +643,20 @@ class DriftCompiler:
         for idx, inv in enumerate(all_invariants, start=1):
             inv.id = f"INV-{idx:03d}"
 
-        findings, deadlocks = self._compile_contradictions(all_invariants, registry, policy_cfg=policy_cfg)
+        findings, deadlocks = self._compile_contradictions(
+            all_invariants,
+            registry,
+            policy_cfg=policy_cfg,
+            refinement_policy=refinement_policy,
+            warnings_out=warnings,
+        )
 
         # Apply expiring ledger + inline suppressions (expired rules automatically re-trigger!)
         suppression_rules = load_ledger_suppressions(root_dir) + scan_inline_suppressions(files, root_dir)
         findings, suppressed_findings, expired_suppressions = apply_suppressions(findings, suppression_rules)
         for idx, f in enumerate(findings, start=1):
             f.id = f"DRF-{idx:03d}"
+            f.fingerprint = finding_fingerprint(f)
 
         if self.attach_patches and findings:
             try:
@@ -351,6 +668,8 @@ class DriftCompiler:
             except ImportError:
                 pass
 
+        concept_clusters = _build_concept_clusters(all_invariants, findings, authority=policy_cfg.authority)
+
         stats: dict[str, int] = {
             "artifacts_scanned": len(artifacts),
             "invariants_extracted": len(all_invariants),
@@ -358,7 +677,9 @@ class DriftCompiler:
             "suppressed_total": len(suppressed_findings),
             "expired_suppressions": len(expired_suppressions),
             "deadlocks_total": len(deadlocks),
+            "concept_clusters_total": len(concept_clusters),
             "smt_verified": sum(1 for f in findings if f.smt_verified),
+            "strict_refinements": sum(1 for f in findings if f.refinement_relation == "strict_refinement"),
             "critical": sum(1 for f in findings if f.severity == Severity.CRITICAL),
             "high": sum(1 for f in findings if f.severity == Severity.HIGH),
             "medium": sum(1 for f in findings if f.severity == Severity.MEDIUM),
@@ -375,13 +696,14 @@ class DriftCompiler:
         return ScanReport(
             project_root=root_dir.as_posix(),
             generated_at=datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-            engine_version="2.3.0",
+            engine_version=__version__,
             artifacts=artifacts,
             invariants=all_invariants,
             findings=findings,
             suppressed_findings=suppressed_findings,
             expired_suppressions=expired_suppressions,
             deadlocks=deadlocks,
+            concept_clusters=concept_clusters,
             warnings=warnings,
             stats=stats,
         )
@@ -391,8 +713,11 @@ class DriftCompiler:
         invariants: list[AtomicInvariant],
         registry: ConceptRegistry,
         policy_cfg: Optional[ProjectPolicyConfig] = None,
+        refinement_policy: Optional[dict[str, Any]] = None,
+        warnings_out: Optional[list[str]] = None,
     ) -> tuple[list[ContradictionFinding], list[dict[str, Any]]]:
         policy = policy_cfg or ProjectPolicyConfig()
+        ref_policy = refinement_policy or {}
         auth_key = lambda inv: _authority_sort_key(inv, policy.authority)
         by_concept: dict[tuple[str, str], list[AtomicInvariant]] = defaultdict(list)
         by_scope: dict[str, list[AtomicInvariant]] = defaultdict(list)
@@ -402,28 +727,46 @@ class DriftCompiler:
 
         raw_findings: list[ContradictionFinding] = []
         deadlocks: list[dict[str, Any]] = []
+        seen_dl_summaries: set[str] = set()
+
+        def _append_deadlocks(new_dls: list[dict[str, Any]]) -> None:
+            for dl in new_dls:
+                sig = str(dl.get("summary") or "")
+                if sig and sig not in seen_dl_summaries:
+                    seen_dl_summaries.add(sig)
+                    deadlocks.append(dl)
 
         for (concept_key, _scope), group in sorted(by_concept.items()):
-            # The same files may disagree independently for several regional scopes.
             seen_pairs: set[tuple[str, str, str]] = set()
-            # Step 1: Collapse intra-file assertions per (file_path, condition_signature)
-            by_file_cond: dict[tuple[str, tuple[tuple[str, str, str], ...]], list[AtomicInvariant]] = defaultdict(list)
+            # Step 1: Collapse intra-file assertions per (file_path, full_condition_sig)
+            by_file_cond: dict[tuple[str, Any], list[AtomicInvariant]] = defaultdict(list)
             for inv in group:
-                by_file_cond[(inv.source.path, inv.condition_signature())].append(inv)
+                by_file_cond[(inv.source.path, _full_cond_sig(inv))].append(inv)
 
             representatives: list[AtomicInvariant] = []
             by_file_reps: dict[str, list[AtomicInvariant]] = defaultdict(list)
 
-            for (file_path, _cond_sig), file_invs in sorted(by_file_cond.items()):
+            for (file_path, _cond_sig), raw_file_invs in sorted(by_file_cond.items()):
+                # Auto-merge compatible same-file lower+upper bounds (e.g. Field(ge=1, le=30)) into Operator.BETWEEN
+                file_invs = _merge_compatible_bilateral_bounds(raw_file_invs)
                 file_invs.sort(
                     key=lambda x: (METHOD_PRIORITY.get(x.extraction_method, 9), x.source.line_start)
                 )
                 primary = file_invs[0]
                 corroborating_lines: list[str] = []
+                had_intra_disjoint = False
 
                 for secondary in file_invs[1:]:
-                    intra = self._evaluate_pair(primary, secondary, registry, canonical_hint=None)
+                    intra = self._evaluate_pair(
+                        primary,
+                        secondary,
+                        registry,
+                        canonical_hint=None,
+                        refinement_policy=ref_policy,
+                    )
                     if intra is not None:
+                        if intra.interval_disjoint:
+                            had_intra_disjoint = True
                         pair_key = (
                             f"{file_path}:{primary.source.line_start}",
                             f"{file_path}:{secondary.source.line_start}",
@@ -435,24 +778,32 @@ class DriftCompiler:
                     else:
                         corroborating_lines.append(f"L{secondary.source.line_start}")
 
+                if had_intra_disjoint and len(file_invs) >= 2:
+                    _append_deadlocks(detect_concept_deadlocks(concept_key, primary.concept_label, file_invs))
+
                 if corroborating_lines:
                     note = f"同文件佐证: {', '.join(corroborating_lines)}"
                     primary.notes = f"{primary.notes}; {note}" if primary.notes else note
                 representatives.append(primary)
                 by_file_reps[file_path].append(primary)
 
-            # Also check intra-file overlapping condition branches (disjoint cohorts are skipped by Z3!)
+            # Check intra-file overlapping condition branches (disjoint cohorts are skipped by Z3!)
             for file_path, f_reps in sorted(by_file_reps.items()):
                 if len(f_reps) < 2:
                     continue
                 for i in range(len(f_reps)):
                     for j in range(i + 1, len(f_reps)):
                         a, b = f_reps[i], f_reps[j]
-                        ov = check_conditions_overlap(a.conditions, b.conditions)
+                        ov = check_invariants_overlap(a, b)
                         if not ov.overlaps:
                             continue
                         intra = self._evaluate_pair(
-                            a, b, registry, canonical_hint=None, overlap_ctx=ov.witness_context
+                            a,
+                            b,
+                            registry,
+                            canonical_hint=None,
+                            overlap_ctx=ov.witness_context,
+                            refinement_policy=ref_policy,
                         )
                         if intra is not None:
                             pair_key = (
@@ -468,23 +819,20 @@ class DriftCompiler:
                 continue
 
             # Detect multi-rule joint Z3 UNSAT deadlocks across distinct files
-            deadlocks.extend(detect_concept_deadlocks(concept_key, representatives[0].concept_label, representatives))
+            _append_deadlocks(detect_concept_deadlocks(concept_key, representatives[0].concept_label, representatives))
 
             # Step 2: Rank representatives by authority
             representatives.sort(key=lambda x: (x.source.path, x.source.line_start))
             representatives.sort(key=auth_key, reverse=True)
 
-            # Check whether this concept contains multi-cohort scoped rules
-            has_cohort_splits = any(bool(r.conditions) for r in representatives) and len(
-                {r.condition_signature() for r in representatives}
+            has_cohort_splits = any(bool(r.conditions or r.condition_expr) for r in representatives) and len(
+                {_full_cond_sig(r) for r in representatives}
             ) > 1
 
             def _rep_id(r: AtomicInvariant) -> str:
                 return f"{r.source.path}:{r.source.line_start}" if has_cohort_splits else r.source.path
 
             if has_cohort_splits:
-                # For each cohort representative, compare against the highest-authority overlapping
-                # representative from every other file, skipping disjoint cohorts via Z3 SMT.
                 for idx_a, left in enumerate(representatives):
                     for right in representatives[idx_a + 1 :]:
                         if left.source.path == right.source.path:
@@ -492,7 +840,7 @@ class DriftCompiler:
                         pair_key = tuple(sorted([_rep_id(left), _rep_id(right)])) + (concept_key,)  # type: ignore[assignment]
                         if pair_key in seen_pairs:
                             continue
-                        ov = check_conditions_overlap(left.conditions, right.conditions)
+                        ov = check_invariants_overlap(left, right)
                         if not ov.overlaps:
                             continue
                         canonical_ref = f"{left.source.location_label} ({left.quantity.display_compact()})"
@@ -503,6 +851,7 @@ class DriftCompiler:
                             canonical_hint=canonical_ref,
                             anchor_inv=left,
                             overlap_ctx=ov.witness_context,
+                            refinement_policy=ref_policy,
                         )
                         if finding is not None:
                             seen_pairs.add(pair_key)
@@ -517,7 +866,7 @@ class DriftCompiler:
                     pair_key = tuple(sorted([anchor.source.path, other.source.path])) + (concept_key,)  # type: ignore[assignment]
                     if pair_key in seen_pairs:
                         continue
-                    ov = check_conditions_overlap(anchor.conditions, other.conditions)
+                    ov = check_invariants_overlap(anchor, other)
                     if not ov.overlaps:
                         continue
                     finding = self._evaluate_pair(
@@ -527,6 +876,7 @@ class DriftCompiler:
                         canonical_hint=canonical_ref,
                         anchor_inv=anchor,
                         overlap_ctx=ov.witness_context,
+                        refinement_policy=ref_policy,
                     )
                     if finding is not None:
                         seen_pairs.add(pair_key)
@@ -541,7 +891,7 @@ class DriftCompiler:
                             pair_key = tuple(sorted([c_rep.source.path, p_rep.source.path])) + (concept_key,)  # type: ignore[assignment]
                             if pair_key in seen_pairs:
                                 continue
-                            ov = check_conditions_overlap(c_rep.conditions, p_rep.conditions)
+                            ov = check_invariants_overlap(c_rep, p_rep)
                             if not ov.overlaps:
                                 continue
                             finding = self._evaluate_pair(
@@ -551,18 +901,24 @@ class DriftCompiler:
                                 canonical_hint=canonical_ref,
                                 anchor_inv=anchor,
                                 overlap_ctx=ov.witness_context,
+                                refinement_policy=ref_policy,
                             )
                             if finding is not None:
                                 seen_pairs.add(pair_key)
                                 raw_findings.append(finding)
 
-        # Step 4: Tier and assertion checks must use the same scope boundary as direct pairs.
+        # Step 4: Tier and assertion checks scoped by the same scope boundary
         for scoped_rules in by_scope.values():
             if policy.check_tier_monotonicity:
                 raw_findings.extend(detect_tier_inversions(scoped_rules, registry, authority_key_fn=auth_key))
             if policy.assertions:
                 raw_findings.extend(
-                    evaluate_cross_concept_assertions(scoped_rules, policy.assertions, authority_key_fn=auth_key)
+                    evaluate_cross_concept_assertions(
+                        scoped_rules,
+                        policy.assertions,
+                        authority_key_fn=auth_key,
+                        warnings_out=warnings_out,
+                    )
                 )
 
         raw_findings.sort(
@@ -576,6 +932,7 @@ class DriftCompiler:
 
         for idx, f in enumerate(raw_findings, start=1):
             f.id = f"DRF-{idx:03d}"
+            f.fingerprint = finding_fingerprint(f)
 
         return raw_findings, deadlocks
 
@@ -587,6 +944,7 @@ class DriftCompiler:
         canonical_hint: Optional[str],
         anchor_inv: Optional[AtomicInvariant] = None,
         overlap_ctx: Optional[dict[str, Any]] = None,
+        refinement_policy: Optional[dict[str, Any]] = None,
     ) -> Optional[ContradictionFinding]:
         qa = left.quantity
         qb = right.quantity
@@ -678,17 +1036,17 @@ class DriftCompiler:
                     f"工作日与自然日混用导致实际执行窗口漂移。"
                 )
 
-        # 4. Relational bound polarity / closed interval range / numeric value conflict
+        # 4. Relational bound polarity / generalized interval / exact & NEQ / numeric value conflict
         else:
             va = qa.comparable_value if qa.comparable_value is not None else qa.value
             vb = qb.comparable_value if qb.comparable_value is not None else qb.value
-            # Durations use days internally. 1e-6 day would hide up to 86.4 ms.
             tolerance = 1e-9 if qa.dimension == "duration" else 1e-6
 
             if qa.operator == Operator.BETWEEN or qb.operator == Operator.BETWEEN:
                 va_hi = qa.comparable_upper if qa.comparable_upper is not None else qa.upper_value
                 vb_hi = qb.comparable_upper if qb.comparable_upper is not None else qb.upper_value
-                same_range = (
+                same_range = False
+                if (
                     qa.operator == Operator.BETWEEN
                     and qb.operator == Operator.BETWEEN
                     and va is not None
@@ -697,10 +1055,43 @@ class DriftCompiler:
                     and vb_hi is not None
                     and abs(va - vb) <= tolerance
                     and abs(va_hi - vb_hi) <= tolerance
-                )
+                    and qa.lower_inclusive == qb.lower_inclusive
+                    and qa.upper_inclusive == qb.upper_inclusive
+                ):
+                    same_range = True
+                elif should_enforce_non_negative([qa, qb]):
+                    # On non-negative domains, BETWEEN [0, hi] is mathematically identical to <= hi (or < hi)
+                    btw, single = (qa, qb) if qa.operator == Operator.BETWEEN else (qb, qa)
+                    b_lo = btw.comparable_value if btw.comparable_value is not None else btw.value
+                    b_hi = btw.comparable_upper if btw.comparable_upper is not None else btw.upper_value
+                    s_val = single.comparable_value if single.comparable_value is not None else single.value
+                    if (
+                        b_lo is not None
+                        and b_hi is not None
+                        and s_val is not None
+                        and abs(b_lo) <= tolerance
+                        and btw.lower_inclusive
+                        and abs(b_hi - s_val) <= tolerance
+                        and (
+                            (single.operator == Operator.LTE and btw.upper_inclusive)
+                            or (single.operator == Operator.LT and not btw.upper_inclusive)
+                        )
+                    ):
+                        same_range = True
+
                 if not same_range:
                     conflict_type = ConflictType.VALUE_CONFLICT
-                    severity = Severity.HIGH
+                    boundary_only_btw = (
+                        qa.operator == Operator.BETWEEN
+                        and qb.operator == Operator.BETWEEN
+                        and va is not None
+                        and vb is not None
+                        and va_hi is not None
+                        and vb_hi is not None
+                        and abs(va - vb) <= tolerance
+                        and abs(va_hi - vb_hi) <= tolerance
+                    )
+                    severity = Severity.LOW if boundary_only_btw else Severity.HIGH
                     title = f"{left.concept_label}区间范围冲突（{qa.display_compact()} vs {qb.display_compact()}）"
                     summary = (
                         f"{left.source.path} 允许范围为「{qa.display_compact()}」，"
@@ -718,7 +1109,7 @@ class DriftCompiler:
                 )
             elif va is not None and vb is not None and abs(va - vb) > tolerance:
                 conflict_type = ConflictType.VALUE_CONFLICT
-                ratio = max(va, vb) / max(min(va, vb), 1e-9) if min(va, vb) > 0 else 2.0
+                ratio = max(abs(va), abs(vb)) / max(min(abs(va), abs(vb)), 1e-9) if min(abs(va), abs(vb)) > 0 else 2.0
                 is_runtime_pair = {left.source.medium, right.source.medium} == {
                     MediumType.CODE,
                     MediumType.PROMPT,
@@ -737,17 +1128,49 @@ class DriftCompiler:
                         f"{left.source.path} 归一化值为「{qa.display_compact()}」，"
                         f"与 {right.source.path} 的「{qb.display_compact()}」存在实质性阈值偏差。"
                     )
-            elif qa.operator != qb.operator and {qa.operator, qb.operator} in (
-                {Operator.LTE, Operator.LT},
-                {Operator.GTE, Operator.GT},
-            ):
-                conflict_type = ConflictType.VALUE_CONFLICT
-                severity = Severity.LOW
-                title = f"{left.concept_label}临界开闭区间不一致（{qa.display_compact()} vs {qb.display_compact()}）"
-                summary = (
-                    f"{left.source.path} 使用「{qa.operator.value}」，而 {right.source.path} 使用「{qb.operator.value}」，"
-                    f"在恰好等于阈值边界时会产生分歧。"
-                )
+            elif va is not None and vb is not None and qa.operator != qb.operator:
+                op_pair = {qa.operator, qb.operator}
+                if op_pair == {Operator.EQ, Operator.NEQ}:
+                    conflict_type = ConflictType.POLARITY_CONFLICT
+                    severity = Severity.CRITICAL
+                    title = f"{left.concept_label}等值互斥冲突（{qa.display_compact()} vs {qb.display_compact()}）"
+                    summary = (
+                        f"{left.source.path} 规定「{qa.display_compact()}」，"
+                        f"而 {right.source.path} 规定「{qb.display_compact()}」，两条约束 100% 逻辑互斥 (UNSAT)。"
+                    )
+                elif op_pair in ({Operator.EQ, Operator.LT}, {Operator.EQ, Operator.GT}):
+                    conflict_type = ConflictType.POLARITY_CONFLICT
+                    severity = Severity.CRITICAL
+                    title = f"{left.concept_label}边界互斥冲突（{qa.display_compact()} vs {qb.display_compact()}）"
+                    summary = (
+                        f"{left.source.path} 要求「{qa.display_compact()}」，"
+                        f"而 {right.source.path} 要求「{qb.display_compact()}」，交集为空 (UNSAT)。"
+                    )
+                elif op_pair in ({Operator.LTE, Operator.LT}, {Operator.GTE, Operator.GT}):
+                    conflict_type = ConflictType.VALUE_CONFLICT
+                    severity = Severity.LOW
+                    title = f"{left.concept_label}临界开闭区间不一致（{qa.display_compact()} vs {qb.display_compact()}）"
+                    summary = (
+                        f"{left.source.path} 使用「{qa.operator.value}」，而 {right.source.path} 使用「{qb.operator.value}」，"
+                        f"在恰好等于阈值边界时会产生分歧。"
+                    )
+                elif Operator.NEQ in op_pair:
+                    conflict_type = ConflictType.VALUE_CONFLICT
+                    severity = Severity.HIGH
+                    title = f"{left.concept_label}不等约束冲突（{qa.display_compact()} vs {qb.display_compact()}）"
+                    summary = (
+                        f"{left.source.path} 使用「{qa.display_compact()}」，"
+                        f"而 {right.source.path} 使用「{qb.display_compact()}」，允许集合存在实质分歧。"
+                    )
+                else:
+                    # e.g. `<= 30` vs `== 30`, `>= 30` vs `== 30`
+                    conflict_type = ConflictType.VALUE_CONFLICT
+                    severity = Severity.MEDIUM
+                    title = f"{left.concept_label}运算符约束不一致（{qa.display_compact()} vs {qb.display_compact()}）"
+                    summary = (
+                        f"{left.source.path} 约束为「{qa.display_compact()}」，"
+                        f"而 {right.source.path} 约束为「{qb.display_compact()}」，两者许可集合不等价。"
+                    )
 
         if conflict_type is None:
             return None
@@ -756,8 +1179,25 @@ class DriftCompiler:
         if smt_cmp is not None and smt_cmp.disjoint and severity != Severity.CRITICAL:
             severity = Severity.CRITICAL
 
+        refinement_rel = (
+            smt_cmp.refinement_relation
+            if smt_cmp is not None
+            else compute_refinement_relation(qa, qb)
+        )
+        # Optional `.driftradar.yaml` refinement_policy: downgrade defensive edge tightening (`strict_refinement`)
+        if (
+            refinement_policy
+            and refinement_policy.get("allow_stricter_edge")
+            and refinement_rel == "strict_refinement"
+            and not (smt_cmp.disjoint if smt_cmp else False)
+        ):
+            target_sev_str = str(refinement_policy.get("stricter_edge_severity", "low")).strip().lower()
+            target_sev = Severity(target_sev_str) if target_sev_str in {s.value for s in Severity} else Severity.LOW
+            if SEVERITY_RANK[severity] > SEVERITY_RANK[target_sev]:
+                severity = target_sev
+
         patches = self._build_patch_suggestions(left, right, conflict_type, canonical_hint, anchor_inv=anchor_inv)
-        return ContradictionFinding(
+        finding = ContradictionFinding(
             id="",
             conflict_type=conflict_type,
             severity=severity,
@@ -775,8 +1215,11 @@ class DriftCompiler:
             interval_disjoint=smt_cmp.disjoint if smt_cmp else False,
             smt_verified=smt_cmp.smt_verified if smt_cmp else False,
             solver_backend=smt_cmp.backend if smt_cmp else "interval",
+            refinement_relation=refinement_rel,
             patch_suggestions=patches,
         )
+        finding.fingerprint = finding_fingerprint(finding)
+        return finding
 
     def _build_patch_suggestions(
         self,
@@ -807,9 +1250,10 @@ class DriftCompiler:
                 target_path=target.source.path,
                 line_start=target.source.line_start,
                 medium=target.source.medium,
-                current_excerpt=target.source.excerpt,
+                current_excerpt=redact_secrets(target.source.excerpt),
                 proposed_action=action,
                 suggested_value=target_val,
+                span=target.source.span,
             )
 
         if is_non_anchor_pair:

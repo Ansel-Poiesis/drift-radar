@@ -366,7 +366,9 @@ class TestV22EnterpriseUpgrades(unittest.TestCase):
                     self.assertEqual(sarif["version"], "2.1.0")
                 with urllib.request.urlopen(f"{base}/api/export?format=json", timeout=5) as r:
                     rep_json = json.loads(r.read().decode("utf-8"))
-                    self.assertTrue(str(rep_json["engine_version"]).startswith("2."))
+                    from drift_radar import __version__
+
+                    self.assertEqual(str(rep_json["engine_version"]), __version__)
             finally:
                 server.should_exit = True
                 th.join(timeout=3)

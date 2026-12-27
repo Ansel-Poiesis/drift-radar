@@ -1,4 +1,4 @@
-# Multi-stage slim CI container for DriftRadar v2.3 (AST + Z3 SMT, no Office/Web bloat)
+# Multi-stage slim CI container for DriftRadar v3.0 (AST + Z3 SMT, no Office/Web bloat)
 FROM python:3.11-slim AS builder
 
 WORKDIR /src

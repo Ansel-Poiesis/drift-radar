@@ -98,6 +98,8 @@ class ArtifactSource(BaseModel):
     last_commit: Optional[str] = None
     last_modified_date: Optional[str] = None
     stale_days: Optional[int] = None
+    span: Optional[tuple[int, int]] = None
+    canonical_coord: Optional[str] = None
 
     @property
     def location_label(self) -> str:
@@ -116,6 +118,8 @@ class NormalizedQuantity(BaseModel):
     dimension: str
     comparable_value: Optional[float] = None
     comparable_upper: Optional[float] = None
+    lower_inclusive: bool = True
+    upper_inclusive: bool = True
     basis: Optional[str] = None
     operator: Operator = Operator.EQ
     polarity: Optional[str] = None
@@ -150,6 +154,16 @@ class NormalizedQuantity(BaseModel):
             "hkd": "HKD",
             "jpy": "JPY",
             "percent": "%",
+            "bps": "bps",
+            "req_per_sec": "req/s",
+            "req_per_min": "req/min",
+            "byte": "B",
+            "kb": "KB",
+            "mb": "MB",
+            "gb": "GB",
+            "kib": "KiB",
+            "mib": "MiB",
+            "gib": "GiB",
             "count": "次",
             "score": "",
             "ratio": "",
@@ -170,11 +184,13 @@ class NormalizedQuantity(BaseModel):
         if self.operator == Operator.BETWEEN and self.value is not None and self.upper_value is not None:
             lo_s = _fmt_num(self.value)
             hi_s = _fmt_num(self.upper_value)
+            lb = "[" if self.lower_inclusive else "("
+            rb = "]" if self.upper_inclusive else ")"
             if unit_label == "%":
-                return f"[{lo_s}% ~ {hi_s}%]{tag_suffix}"
+                return f"{lb}{lo_s}% ~ {hi_s}%{rb}{tag_suffix}"
             if unit_label:
-                return f"[{lo_s} ~ {hi_s}] {unit_label}{tag_suffix}"
-            return f"[{lo_s} ~ {hi_s}]{tag_suffix}"
+                return f"{lb}{lo_s} ~ {hi_s}{rb} {unit_label}{tag_suffix}"
+            return f"{lb}{lo_s} ~ {hi_s}{rb}{tag_suffix}"
 
         op = self.operator.value
         val_str = self.raw_value
@@ -202,6 +218,7 @@ class AtomicInvariant(BaseModel):
     concept_label: str
     scope: str = "global"
     conditions: list[ConditionPredicate] = Field(default_factory=list)
+    condition_expr: Optional[dict[str, Any]] = None
     quantity: NormalizedQuantity
     source: ArtifactSource
     confidence: float = Field(default=1.0, ge=0.0, le=1.0)
@@ -232,6 +249,9 @@ class PatchSuggestion(BaseModel):
     auto_applicable: bool = False
     anchor_path: Optional[str] = None
     anchor_digest: Optional[str] = None
+    span: Optional[tuple[int, int]] = None
+    verification_status: Optional[str] = None
+    verification_detail: Optional[str] = None
 
 
 class ContradictionFinding(BaseModel):
@@ -254,6 +274,8 @@ class ContradictionFinding(BaseModel):
     interval_disjoint: bool = False
     smt_verified: bool = False
     solver_backend: str = "interval"
+    refinement_relation: Optional[str] = None
+    fingerprint: Optional[str] = None
     unified_diff: Optional[str] = None
     patch_suggestions: list[PatchSuggestion] = Field(default_factory=list)
 
@@ -270,6 +292,8 @@ class ArtifactSummary(BaseModel):
     last_commit: Optional[str] = None
     last_modified_date: Optional[str] = None
     stale_days: Optional[int] = None
+    span: Optional[tuple[int, int]] = None
+    canonical_coord: Optional[str] = None
 
 
 class ScanReport(BaseModel):
@@ -277,12 +301,14 @@ class ScanReport(BaseModel):
 
     project_root: str
     generated_at: str
-    engine_version: str = "2.3.0"
+    engine_version: str = "3.0.0"
     artifacts: list[ArtifactSummary] = Field(default_factory=list)
     invariants: list[AtomicInvariant] = Field(default_factory=list)
     findings: list[ContradictionFinding] = Field(default_factory=list)
     suppressed_findings: list[dict[str, Any]] = Field(default_factory=list)
     expired_suppressions: list[dict[str, Any]] = Field(default_factory=list)
     deadlocks: list[dict[str, Any]] = Field(default_factory=list)
+    concept_clusters: list[dict[str, Any]] = Field(default_factory=list)
+    ratchet_summary: Optional[dict[str, Any]] = None
     warnings: list[str] = Field(default_factory=list)
     stats: dict[str, int] = Field(default_factory=dict)

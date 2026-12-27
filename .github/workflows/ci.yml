@@ -8,10 +8,17 @@ on:
 
 jobs:
   test-full-stack:
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.os }}
     strategy:
+      fail-fast: false
       matrix:
-        python-version: ["3.11", "3.12"]
+        include:
+          - os: ubuntu-latest
+            python-version: "3.11"
+          - os: ubuntu-latest
+            python-version: "3.12"
+          - os: windows-latest
+            python-version: "3.12"
 
     steps:
       - uses: actions/checkout@v4
@@ -28,24 +35,27 @@ jobs:
           python -m pip install --upgrade pip setuptools wheel
           python -m pip install -e ".[ast,smt,office,pdf,web,dev]"
 
+      - name: Verify CLI version
+        run: |
+          python -B -X utf8 -c "import subprocess, sys; out = subprocess.check_output([sys.executable, '-B', '-X', 'utf8', '-m', 'drift_radar', '--version'], text=True).strip(); print(out); assert '3.0.0' in out"
+
       - name: Run full unit test suite
         run: python -B -X utf8 -m unittest discover -s tests -v
 
-      - name: Run enterprise benchmark regression
+      - name: Run 15-scenario enterprise benchmark regression
         run: |
-          python -B -X utf8 -m drift_radar benchmark \
-            --json-out .runtime/benchmark.json \
-            --md-out .runtime/benchmark.md
+          python -B -X utf8 -m drift_radar benchmark --json-out .runtime/benchmark.json --md-out .runtime/benchmark.md
+          python -B -X utf8 -c "import json; d = json.load(open('.runtime/benchmark.json', encoding='utf-8')); sm = d['summary']; assert sm['scenario_count'] == 15 and sm['micro_f1'] == 1.0 and sm['negative_false_positives'] == 0, sm"
 
-      - name: Build sdist and wheel
-        run: python -B -X utf8 -m build --no-isolation
+      - name: Build sdist and wheel & verify bundled UI assets
+        run: |
+          python -B -X utf8 -m build --no-isolation
+          python -B -X utf8 -c "import glob, zipfile; whls = glob.glob('dist/drift_radar-3.0.0-*.whl'); assert len(whls) == 1, whls; names = set(zipfile.ZipFile(whls[0]).namelist()); req = {'drift_radar/report_ui/tokens.css','drift_radar/report_ui/topology.js','drift_radar/report_ui/review.css','drift_radar/report_ui/review.js','drift_radar/report_ui/workbench.css','drift_radar/report_ui/workbench.js'}; missing = req - names; assert not missing, missing; print('Wheel UI assets verified:', len(req))"
 
-      - name: Verify demo, SARIF, diff & PR comment outputs
+      - name: Verify demo, HTML, SARIF, diff & PR comment outputs
         run: |
           python -B -X utf8 -m drift_radar demo
-          test -f .runtime/demo_report.sarif
-          test -f .runtime/demo_alignment.diff
-          test -f .runtime/demo_pr_comment.md
+          python -B -X utf8 -c "from pathlib import Path; req = ['.runtime/demo_report.html','.runtime/demo_report.sarif','.runtime/demo_alignment.diff','.runtime/demo_pr_comment.md']; missing = [p for p in req if not Path(p).is_file()]; assert not missing, missing"
 
   test-minimal-wheel:
     runs-on: ubuntu-latest
@@ -61,15 +71,22 @@ jobs:
         run: |
           python -m pip install --upgrade pip setuptools wheel build
           python -m build --no-isolation
-          python -m pip install dist/*.whl
+          python -m pip install dist/drift_radar-3.0.0-*.whl
 
       - name: Verify installed CLI works from outside repo directory without optional extras
         run: |
-          mkdir -p /tmp/driftradar-smoke && cd /tmp/driftradar-smoke
+          mkdir -p /tmp/driftradar-smoke/sample
+          printf '客户在 7 天内可申请全额退款。\n' > /tmp/driftradar-smoke/sample/policy.md
+          printf 'MAX_REFUND_WINDOW_DAYS = 14\n' > /tmp/driftradar-smoke/sample/service.py
+          cd /tmp/driftradar-smoke
+          drift-radar --version | grep -q "3.0.0"
           drift-radar demo
           test -f .driftradar-demo/demo_report.html
           test -f .driftradar-demo/demo_report.sarif
           test -f .driftradar-demo/demo_alignment.diff
+          drift-radar scan /tmp/driftradar-smoke/sample --html-out /tmp/driftradar-smoke/scan.html --sarif-out /tmp/driftradar-smoke/scan.sarif
+          test -f /tmp/driftradar-smoke/scan.html
+          test -f /tmp/driftradar-smoke/scan.sarif
           drift-radar benchmark
           drift-radar doctor . --json
           ! drift-radar serve 2>&1 | grep -q "Traceback"
