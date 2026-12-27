@@ -312,9 +312,10 @@ def _finding_html(f: ContradictionFinding) -> str:
             status_tag = '<span class="tag tag-ok">语法通过</span>'
         elif p.verification_status:
             status_tag = f'<span class="tag tag-high">{esc(p.verification_status)}</span>'
+        clean_diff = redact_diff(p.unified_diff).replace("\r\n", "\n").replace("\r", "\n") if p.unified_diff else ""
         preview = (
-            f'<div class="diff-slot"><pre class="raw-diff">{esc(redact_diff(p.unified_diff))}</pre></div>'
-            if p.unified_diff
+            f'<div class="diff-slot"><pre class="raw-diff">{esc(clean_diff)}</pre></div>'
+            if clean_diff
             else ""
         )
         patches.append(
@@ -631,5 +632,5 @@ def render_html_report(report: ScanReport) -> str:
 
 def write_html_report(report: ScanReport, out_path: Path) -> Path:
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    out_path.write_text(render_html_report(report), encoding="utf-8")
+    out_path.write_text(render_html_report(report), encoding="utf-8", newline="\n")
     return out_path

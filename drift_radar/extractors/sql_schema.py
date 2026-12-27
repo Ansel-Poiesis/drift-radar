@@ -328,10 +328,9 @@ def _extract_file_events(
     root_dir: Path,
     registry: ConceptRegistry,
 ) -> list[_SqlEvent]:
-    raw_bytes = path.read_bytes()
-    raw_text_exact = raw_bytes.decode("utf-8", errors="replace")
-    line_index = LineOffsetIndex(raw_text_exact)
-    raw_text = raw_text_exact.removeprefix("\ufeff")
+    raw_text = path.read_text(encoding="utf-8-sig", errors="replace")
+    raw_text_exact = raw_text
+    line_index = LineOffsetIndex(raw_text)
     lines = raw_text.splitlines()
     rel_path = rel_posix_path(path, root_dir)
 

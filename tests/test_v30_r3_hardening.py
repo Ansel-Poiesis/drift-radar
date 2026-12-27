@@ -243,6 +243,42 @@ class TestV30R3Hardening(unittest.TestCase):
         self.assertEqual(res.exit_code, 0, res.output)
         self.assertIn("3.0.0", res.output)
 
+    def test_v30_crlf_windows_sql_config_spans_and_html_roundtrip(self) -> None:
+        import shutil
+
+        from drift_radar.reporter import render_html_report, write_html_report
+
+        demo_src = Path(__file__).resolve().parent.parent / "examples" / "acme_refund_case"
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            work = t / "acme_crlf"
+            shutil.copytree(demo_src, work)
+            # Convert every file in the fixture to Windows CRLF (+ BOM on SQL)
+            for fp in work.iterdir():
+                raw = fp.read_bytes().replace(b"\r\n", b"\n").replace(b"\n", b"\r\n")
+                if fp.suffix == ".sql":
+                    raw = b"\xef\xbb\xbf" + raw
+                fp.write_bytes(raw)
+            (work / "cfg.toml").write_bytes(
+                b"# header\r\n[billing]\r\nmax_refund_window_days = 14\r\n"
+            )
+            (work / "cfg.properties").write_bytes(
+                b"# header\r\nbilling.auto-approve-refund-limit=5000\r\n"
+            )
+
+            rep = DriftCompiler(attach_patches=True).scan(work)
+            html_out = write_html_report(rep, t / "crlf_report.html")
+            self.assertEqual(html_out.read_text(encoding="utf-8"), render_html_report(rep))
+            self.assertNotIn("\r", render_html_report(rep))
+
+            res = apply_report_patches(rep, root_dir=work, dry_run=False)
+            self.assertFalse(res.rolled_back)
+            self.assertGreater(res.edits_applied, 20)
+            self.assertEqual(res.edits_skipped, 0)
+            sql_after = (work / "migrations_schema.sql").read_text(encoding="utf-8-sig")
+            self.assertIn("DEFAULT FALSE", sql_after)
+            self.assertIn("<= 2000", sql_after)
+
 
 if __name__ == "__main__":
     unittest.main()

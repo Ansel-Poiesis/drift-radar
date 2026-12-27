@@ -25,7 +25,7 @@ All notable changes to **DriftRadar** are documented in this file.
 - **Shared `oklch` Light/Dark Design System (`drift_radar/report_ui/*`)**: Unified offline single-file HTML report and live FastAPI Web Workbench with zero external CDN dependencies and zero native `window.confirm` popups.
 - **Interactive Directed SVG Conflict Topology Engine 2.0**: Authoritative anchor star badges, directed `anchor → drift` edges, zoom/fit controls, concept scoping, and click-to-filter jump into findings.
 - **Offline 3-State Review & Workbench Upgrades**: Added 3-state offline review (`确认修复` / `申请豁免` / `已知接受`) with 50-step `Ctrl+Z` undo, PR Comment / Ignore YAML exports, Concept Star Ruler, Fine-Grained Patch Cherry-Pick & 2PC Rollback panel, Dynamic Multi-Dimensional Z3 Sandbox 2.0, and CLI `--version` / `-V`.
-- **15-Scenario Enterprise Benchmark** (`36/36`, `100.0%` Precision/Recall/F1, `0` hard-negative FPs, `32` Z3-verified) and **168/168** unit tests.
+- **15-Scenario Enterprise Benchmark** (`36/36`, `100.0%` Precision/Recall/F1, `0` hard-negative FPs, `32` Z3-verified) and **169/169** unit tests.
 
 ## [2.3.0] — 2026-12-25
 

@@ -91,9 +91,8 @@ class TomlConfigExtractor(BaseExtractor):
     ) -> list[AtomicInvariant]:
         if tomllib is None:
             return []
-        raw_text_exact = path.read_bytes().decode("utf-8", errors="replace")
-        line_index = LineOffsetIndex(raw_text_exact)
-        raw_text = raw_text_exact.removeprefix("\ufeff")
+        raw_text = path.read_text(encoding="utf-8-sig", errors="replace")
+        line_index = LineOffsetIndex(raw_text)
         raw_lines = raw_text.splitlines()
         rel_path = rel_posix_path(path, root_dir)
 
@@ -250,9 +249,9 @@ class PropertiesConfigExtractor(BaseExtractor):
         root_dir: Path,
         registry: ConceptRegistry,
     ) -> list[AtomicInvariant]:
-        raw_text_exact = path.read_bytes().decode("utf-8", errors="replace")
+        raw_text_exact = path.read_text(encoding="utf-8-sig", errors="replace")
         line_index = LineOffsetIndex(raw_text_exact)
-        raw_lines = raw_text_exact.removeprefix("\ufeff").splitlines()
+        raw_lines = raw_text_exact.splitlines()
         rel_path = rel_posix_path(path, root_dir)
 
         doc_version: Optional[str] = None

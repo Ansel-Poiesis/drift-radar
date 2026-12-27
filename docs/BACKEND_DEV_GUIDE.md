@@ -137,7 +137,7 @@ class TerraformExtractor(BaseExtractor):
 ## 四、测试、15 场景 Benchmark 与 Wheel 资产发版检验
 
 ```bash
-# 1. 全量单元测试（标准库 unittest，168/168 用例，零额外测试框架依赖）
+# 1. 全量单元测试（标准库 unittest，169/169 用例，零额外测试框架依赖）
 python -B -X utf8 -m unittest discover -s tests -v
 
 # 2. 15 场景企业级 Benchmark（36/36 · 100.0% P/R/F1 · 0 负样本误报）
